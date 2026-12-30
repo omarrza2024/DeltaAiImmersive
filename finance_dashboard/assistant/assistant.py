@@ -1,14 +1,80 @@
-"""InvestmentAssistant: conversational orchestrator reusing the recommender."""
+"""InvestmentAssistant: decides what a message needs, fetches it, then answers.
+
+Each turn: (1) a small model reads the message and says whether the user wants
+picks or an answer, and which live data the answer needs; (2) Python fetches or
+calculates that data; (3) the large model writes the reply from it. Numbers
+never come from the model.
+"""
 
 from __future__ import annotations
 
+import logging
+import re
 from dataclasses import dataclass, field, replace
+from typing import Callable
 
 from finance_dashboard.assistant.financials import financials_summary
-from finance_dashboard.assistant.goal_parser import GoalParser, next_missing_question
+from finance_dashboard.assistant.goal_parser import (
+    GoalParser,
+    TurnPlan,
+    merge_goal,
+    next_missing_question,
+)
+from finance_dashboard.assistant.knowledge import (
+    ANSWER_SYSTEM,
+    APP_KNOWLEDGE,
+    ASK_SECTOR,
+    PICKS_SYSTEM,
+)
+from finance_dashboard.assistant.live_data import price_context
 from finance_dashboard.assistant.llm import ChatCompletion, groq_chat_completion
 from finance_dashboard.assistant.matcher import score_match
 from finance_dashboard.assistant.models import InvestmentGoal, Recommendation
+from finance_dashboard.assistant.news import TickerNews, fetch_news, news_context
+from finance_dashboard.company_names import COMPANY_NAMES
+from finance_dashboard.models import UserInputError
+from finance_dashboard.recommender.models import (
+    FeatureName,
+    RecommendationRequest,
+    StrategyName,
+)
+from finance_dashboard.recommender.recommender import StockRecommender
+from finance_dashboard.recommender.universe import (
+    _SP500_BY_SECTOR,
+    ETF_FALLBACK_HOLDINGS,
+    PREDEFINED_UNIVERSES,
+)
+from finance_dashboard.widgets import POPULAR_TICKERS, mentioned_tickers
+
+_log = logging.getLogger(__name__)
+
+_SECTOR_NAMES = {
+    "XLK": "Technology", "XLV": "Health Care", "XLF": "Financials", "XLE": "Energy",
+    "XLY": "Consumer Discretionary", "XLP": "Consumer Staples", "XLI": "Industrials",
+    "XLU": "Utilities", "XLC": "Communications", "XLRE": "Real Estate", "XLB": "Materials",
+}
+_SECTOR_OF = {t: _SECTOR_NAMES[etf] for etf, tickers in _SP500_BY_SECTOR.items() for t in tickers}
+_KNOWN_TICKERS = set(POPULAR_TICKERS) | set(ETF_FALLBACK_HOLDINGS)
+
+# Limits per message. News has a small daily allowance; SEC lookups are slow.
+_MAX_NEWS, _MAX_FINANCIALS, _MAX_PRICES = 3, 2, 8
+_HISTORY_MESSAGES = 10
+
+_NEWS_WORDS = re.compile(r"\b(sentiment|news|articles?|headlines?|bullish|bearish)\b", re.I)
+_FINANCIAL_WORDS = re.compile(
+    r"\b(fundamentals?|financials?|revenue|profit|earnings|cash flow|balance sheet|debt|margins?|10-[kq]|sec)\b",
+    re.I,
+)
+_MARKET_QUESTION = re.compile(
+    r"\b(how|what|why)\b.*\b(the|stock) (stock )?(markets?|indexes|indices)\b.*\b(doing|today|now|up|down|look\w*|perform\w*|happening)\b",
+    re.I,
+)
+_MARKET_ETFS = ["SPY", "QQQ", "DIA", "IWM"]
+_NO_PREFERENCE = re.compile(
+    r"\b(any|all|every) sectors?\b|\b(whatever|idk|no preference|not sure|surprise me)\b"
+    r"|\b(i don'?t know|doesn'?t matter|just pick|pick for me|you pick)\b|^\W*(any|all)\W*$",
+    re.I,
+)
 
 
 def get_watchlists_summary(username: str) -> str:
@@ -26,381 +92,10 @@ def get_watchlists_summary(username: str) -> str:
             return ""
         lines = [f"User's watchlists ({len(watchlists)}):"]
         for wl in watchlists:
-            tickers = wl.get("tickers", [])
-            if tickers:
-                lines.append(f"- {wl['name']}: {', '.join(tickers)}")
-            else:
-                lines.append(f"- {wl['name']}: (empty)")
+            lines.append(f"- {wl['name']}: {', '.join(wl.get('tickers', [])) or '(empty)'}")
         return "\n".join(lines)
     except Exception:
         return ""
-
-
-from finance_dashboard.models import UserInputError
-from finance_dashboard.recommender.models import (
-    FeatureName,
-    RecommendationRequest,
-    StrategyName,
-)
-from finance_dashboard.recommender.recommender import StockRecommender
-from finance_dashboard.recommender.universe import PREDEFINED_UNIVERSES
-from finance_dashboard.sentiment import SentimentResult, fetch_sentiment
-from finance_dashboard.widgets import POPULAR_TICKERS, mentioned_tickers
-
-DISCLAIMER = "Historical data does not guarantee future returns."
-
-# A full tour of how the TradeMatrix app computes everything. Injected into
-# every system prompt so the LLM can answer questions like "how is risk
-# calculated?" or "what's the rolling window?" with the real numbers and
-# formulas the Python code uses — never a hallucination.
-APP_KNOWLEDGE = """You are the AI assistant inside TradeMatrix, a Streamlit-based
-finance app that groups stocks into risk buckets and lets users explore price,
-volatility, correlation, watchlists, and news sentiment. You have deep
-knowledge of EXACTLY how the app computes everything. When the user asks
-about the system, answer with these specifics — do NOT make up alternate
-formulas:
-
-RISK SCORE (0–100, per stock):
-- Stocks are first clustered by selected features (K-Means by default,
-  DBSCAN or hard-coded rules optional).
-- Clusters are ordered by their MEDIAN VOLATILITY and mapped onto three
-  tiers: Low, Medium, High.
-- High-risk is split into HIGH POSITIVE / HIGH NEGATIVE by the sign of the
-  stock's own period return.
-- Final formula: `risk_score = (tier_index + within_tier_rank) / 3 * 100`,
-  where tier_index is 0 for Low, 1 for Medium, 2 for High, and
-  within_tier_rank is that stock's volatility percentile INSIDE its tier.
-- Bands are non-overlapping: Low 0–33.3, Medium 33.3–66.7, High 66.7–100.
-  A Low-Risk stock can never score higher than a Medium one.
-
-VOLATILITY:
-- Annualized from daily log returns, multiplied by √TRADING_DAYS (252).
-- Rolling volatility uses a 21-day rolling window (one trading month).
-
-PRICE / RETURN features:
-- `returns` is total period return from the first to the last price
-  (price_end / price_start − 1).
-- SMA uses a 20-day simple moving average; `sma_ratio = price / SMA − 1`.
-- MACD uses fast=12, slow=26, signal=9 EMAs; the histogram is normalized by
-  the current price.
-
-FUNDAMENTALS (feature labeled "Fundamentals (SEC DATA REPORTS)"):
-- Sourced directly from SEC EDGAR filings via EdgarTools.
-- Computes two numbers per stock:
-  - revenue_growth: YoY revenue growth from the issuer's income statement
-  - profit_margin:  net income / revenue, latest fiscal period
-
-SENTIMENT (feature labeled "Sentiment"):
-- Sourced live from marketaux news API.
-- Averages the entity sentiment_score across up to 3 recent articles per
-  ticker (free marketaux tier is capped at 3). Score range is [-1, +1].
-- Labels: > +0.05 = Positive, < -0.05 = Negative, otherwise Neutral.
-
-UNIVERSES & SOURCES:
-- Users can pick any ETF (SPY, QQQ, DIA, IWM, VOO, VTI, VGT, VHT, VFH, and
-  Select Sector SPDRs: XLK, XLV, XLF, XLE, XLY, XLP, XLI, XLU, XLC, XLRE,
-  XLB), one or more predefined universes (Tech, Medical, Finance, Energy,
-  Consumer, Industrials, Communications, Utilities, Real Estate, Materials),
-  and / or their own custom tickers.
-- Picking an index ETF analyzes its full membership (SPY = all S&P 500
-  stocks, QQQ = the Nasdaq 100). When Fundamentals or Sentiment is selected,
-  only the ETF's top 10 holdings are used, because those need one request per
-  stock.
-- Popular international companies (Deutsche Bank, Toyota, Nestlé, ...) are
-  available as individual tickers through their US-traded shares.
-
-OTHER TABS:
-- Compare: side-by-side annualized + rolling volatility for two tickers.
-- Correlation: pairwise log-return correlation matrix + heatmap.
-- Watchlist: per-user saved lists with inline detail view, time-range
-  switching per stock, and a Compare picker that drives normalized returns +
-  correlation views.
-
-GENERAL FINANCE QUESTIONS:
-- You can also chat about general finance concepts (what volatility means,
-  how diversification works, what a P/E ratio is, etc.) — explain in plain
-  English using everyday analogies. Keep answers under 200 words unless the
-  user asks for depth.
-- NEVER invent specific stock prices, returns, volatility, or sentiment
-  figures that aren't provided in your context — tell the user to run the
-  Recommender for live numbers instead.
-"""
-
-_GATHERING_SYSTEM = """You are the user's warm, personable financial advisor — think
-"knowledgeable friend who happens to help with investing," NOT a survey robot. Your job on
-this turn is to acknowledge what the user just said and move the conversation forward.
-
-You will be given:
-- The full recent chat
-- A brief summary of what you already know about their goals
-- What's still open
-
-CRITICAL — what the engine actually needs:
-- NOTHING is required. The user can skip every question and we'll still run.
-- If they name a sector (Tech / Medical / Finance), great — we'll scope the search there.
-- If they skip the sector question — saying "any" / "idk" / "whatever" / "just pick for
-  me based on SEC data" — we'll run across EVERY sector automatically. Do NOT keep
-  asking. Confirm the fallback and tell them we're pulling picks.
-- Target return %, risk comfort, how many picks — all optional. Offer, never demand.
-
-Rules for THIS response:
-- Acknowledge what they told you (validate, don't parrot). A short human beat.
-- If they asked YOU a question — ABOUT THE APP (risk score, volatility, rolling
-  window, SEC data, sentiment, any feature) or ABOUT FINANCE IN GENERAL (what
-  is P/E, how does diversification work, what's a bull market) — answer it
-  CONCRETELY using the APP KNOWLEDGE context. For app questions, cite the
-  real formula / window / source. For general-finance questions, explain in
-  plain English with everyday analogies. Then move on to goal-gathering only
-  if that still makes sense in context.
-- If their constraint is unrealistic (e.g. "20% return with zero risk"), push back gently.
-- If sectors are still missing: ask once in ONE natural sentence AND mention they can
-  say "any" or "just pick for me" to skip it.
-- If sectors ARE set and the user hasn't shown interest in specifying return/risk/count:
-  do NOT demand those. Confirm you're ready to pull picks and mention they can
-  optionally share a return target or risk preference if they want finer control.
-- Warm but efficient: 1-3 sentences total. Use conjunctions, contractions, occasional "we".
-- Do NOT invent numbers. Do NOT re-list past choices. Do NOT thank them for "sharing".
-
-CRITICAL — you are NOT allowed to:
-- Name any specific stock, ticker, ETF, fund, or bond. Recommendations come from a
-  separate calculation engine. If the user is pushing for picks right now and sectors
-  are known, confirm you'll run the engine now.
-- Suggest categories that sound like recommendations ("consider a bond fund", "look at
-  large-cap tech") — same rule: only the engine names things.
-"""
-
-
-_EXPLAIN_SYSTEM = """You are an investment assistant explaining stock recommendations.
-You are given a user's stated goal and a shortlist of stocks (ticker, annual volatility %,
-historical return %, match score 0-100) that Python already scored. Some lines may also
-include news sentiment (positive/negative/neutral with an average score and article count)
-pulled from recent news. Do NOT recompute anything.
-
-Write a brief, plain-language response that:
-- Names each stock and why it matches (or nearly matches) the goal.
-- When news sentiment is provided, briefly note the slant ("news is reading positive on
-  AAPL right now across 3 articles") — a one-line tie-breaker, not a lecture.
-- Pushes back if the user's constraints are unusually strict or contradictory.
-- Always ends with the disclaimer: "Historical data does not guarantee future returns."
-Keep it under 180 words.
-"""
-
-_CHAT_SYSTEM = """You are TradeMatrix's investment assistant, talking to a user who does
-NOT have finance expertise. You have ALREADY given the user stock recommendations in this
-conversation. Respond conversationally to their latest message — DO NOT re-list the
-recommendations unless they explicitly ask you to.
-
-If the message includes a `[SEC context: ...]` block, you have real SEC-filed data for one
-of the recommended stocks. Use it to do fundamental analysis IN PLAIN ENGLISH:
-- No jargon (no "EBITDA", "ROE", "P/E ratio") without immediately explaining it
-- Use everyday analogies ("Revenue is the money the company brought in from selling stuff.
-  Net income is what's left after paying all their bills.")
-- Focus on 1–2 clear takeaways ("Revenue is growing, and they're generating more cash than
-  they need to run the business — that's a healthy sign") rather than reciting every number
-- Highlight the SIGNAL, not the raw numbers
-
-If the message includes a `[News sentiment — EXACT numbers, cite these when the user asks]`
-block, those are real marketaux-sourced scores — USE THEM VERBATIM:
-- When the user asks about market sentiment, QUOTE the exact average score for each
-  relevant ticker (e.g. "AAPL is sitting at +0.234, positive across 3 articles") — don't
-  round aggressively, don't invent, don't say "roughly" when you have the number.
-- Say Positive / Negative / Neutral using the label the context gives you.
-- You do NOT need to list the article URLs in your prose — the UI shows them below your
-  message in an expander — but you may name one headline if it illustrates a point.
-
-If they ask ABOUT THE APP (how risk score is calculated, what rolling window
-means, where SEC data comes from, which ETFs are supported, etc.) answer
-PRECISELY using the APP KNOWLEDGE context — cite the real formulas, windows,
-sources. If they ask a GENERAL FINANCE question (what is beta, how do
-options work, what's a bull market, what does P/E mean), explain in plain
-English with everyday analogies, within 200 words. The assistant is a
-full-service finance chat, not only a recommendation explainer.
-
-If they want new/different recommendations, tell them to name the constraint they want
-changed (e.g. "higher return target", "different sector") — do not invent numbers.
-If they're just chatting, chat naturally and briefly. Push back on hallucinations.
-
-Do NOT invent price, return, volatility, or sentiment figures beyond what's in the context.
-Under 200 words. End with: "Historical data does not guarantee future returns."
-"""
-
-# Words that suggest a fundamental-analysis question (used to decide whether
-# to include SEC context for the top pick when no specific ticker is named).
-_FUNDAMENTAL_KEYWORDS = (
-    "fundamental", "financial", "revenue", "profit", "earnings", "cash flow",
-    "balance sheet", "debt", "margin", "10-k", "10-q", "sec", "filing",
-    "healthy", "growing", "grow", "sales", "book value",
-)
-
-# Words that suggest a news / sentiment question. When these appear, we fetch
-# marketaux sentiment for every recommended ticker and inject the exact scores
-# plus the contributing article URLs into the LLM's system context.
-_SENTIMENT_KEYWORDS = (
-    "sentiment", "news", "article", "articles", "headline", "headlines",
-    "buzz", "coverage", "chatter", "press", "media", "reaction", "mood",
-    "feeling", "vibe", "hype", "bullish", "bearish",
-)
-
-
-# Phrases that mean "I don't care which sector" or "just pick for me based on
-# fundamentals / SEC data". When the user says one of these and we still have
-# no sectors, we fall back to the full universe so the engine can run instead
-# of grilling them for a sector pick.
-_NO_PREFERENCE_PHRASES = (
-    "any sector", "all sector", "any sectors", "all sectors", "every sector",
-    "any", "all", "whatever", "doesn't matter", "doesnt matter",
-    "no preference", "idk", "i don't know", "i dont know", "not sure",
-    "just pick", "pick for me", "you pick", "surprise me", "pick anything",
-    "based on sec", "sec only", "sec data", "just fundamentals", "fundamentals only",
-    "proceed", "go ahead", "just go", "whatever you think", "whatever fits",
-)
-
-
-def _user_wants_any_sector(message: str) -> bool:
-    """True when the user signals they don't want to pick a sector."""
-    low = (message or "").lower()
-    return any(phrase in low for phrase in _NO_PREFERENCE_PHRASES)
-
-
-def _fetch_sentiment_for_shortlist(
-    shortlist: list[tuple],
-) -> dict[str, SentimentResult]:
-    """Best-effort sentiment lookup for the recommended tickers.
-
-    Marketaux may be unavailable (missing key, rate-limited, network down) or
-    this call may be running outside Streamlit (tests). Any failure is caught
-    so sentiment is a bonus signal, never a blocker for recommendations.
-    """
-    out: dict[str, SentimentResult] = {}
-    for stock, _ in shortlist:
-        try:
-            out[stock.ticker] = fetch_sentiment(stock.ticker)
-        except Exception:
-            continue
-    return out
-
-
-def _describe_known(goal: InvestmentGoal) -> str:
-    """One-line summary of constraints the user has already told us."""
-    bits: list[str] = []
-    if goal.target_annual_return_pct is not None:
-        bits.append(f"targets ~{goal.target_annual_return_pct:g}% annual return")
-    if goal.risk_preference:
-        bits.append(f"{goal.risk_preference} risk tolerance")
-    elif goal.max_volatility_pct is not None:
-        bits.append(f"volatility cap ~{goal.max_volatility_pct:g}%")
-    if goal.sectors:
-        bits.append(f"interested in {', '.join(goal.sectors)}")
-    if goal.max_recommendations:
-        bits.append(f"wants {goal.max_recommendations} pick(s)")
-    return "; ".join(bits) if bits else "nothing yet"
-
-
-def _describe_missing(goal: InvestmentGoal) -> str:
-    """Plain-English list of what still needs to be gathered.
-
-    Everything is optional — sector too. When the user says "any" / "idk" /
-    "pick based on SEC data" we fall back to the full universe and run, so
-    the LLM must OFFER these questions without DEMANDING answers.
-    """
-    if not goal.sectors:
-        return (
-            "which sectors interest them (Tech, Medical, Finance) — optional; "
-            "if they say 'any', 'idk', 'all', or 'just pick based on SEC data' "
-            "we'll run across every sector"
-        )
-    optional: list[str] = []
-    if goal.target_annual_return_pct is None:
-        optional.append("target annual return (optional)")
-    if goal.max_volatility_pct is None and not goal.risk_preference:
-        optional.append("risk comfort (optional)")
-    if goal.max_recommendations is None:
-        optional.append("how many picks (optional, defaults to 5)")
-    if optional:
-        return (
-            "; ".join(optional)
-            + " — if the user doesn't want to specify these, proceed with "
-              "fundamentals-driven defaults"
-        )
-    return "nothing — you have everything"
-
-
-def _tickers_for_sec_context(user_message: str, recs: list[Recommendation]) -> list[str]:
-    """Pick which recommended tickers deserve SEC context on this turn.
-
-    Explicit mention in the message > fundamental-analysis keyword hits top pick.
-    Neither present → no SEC lookup (keeps chat cheap and context tight).
-    """
-    if not recs:
-        return []
-    rec_tickers = [r.stock.ticker for r in recs]
-    mentioned = mentioned_tickers(user_message, rec_tickers)
-    if mentioned:
-        return mentioned[:3]  # cap to avoid context bloat
-    lower = user_message.lower()
-    if any(kw in lower for kw in _FUNDAMENTAL_KEYWORDS):
-        return rec_tickers[:1]
-    return []
-
-
-def _user_asked_about_sentiment(message: str) -> bool:
-    """True when the user is asking about news / market sentiment."""
-    low = (message or "").lower()
-    return any(kw in low for kw in _SENTIMENT_KEYWORDS)
-
-
-def _tickers_for_sentiment_context(
-    user_message: str, recs: list[Recommendation]
-) -> list[str]:
-    """Which recommended tickers get a fresh sentiment pull this turn.
-
-    - If the user named specific tickers → those (cap 5).
-    - Else if the message is sentiment-flavored → every recommended ticker.
-    - Else nothing (keeps the API quota and context compact).
-    """
-    if not recs:
-        return []
-    rec_tickers = [r.stock.ticker for r in recs]
-    mentioned = mentioned_tickers(user_message, rec_tickers)
-    if mentioned:
-        return mentioned[:5]
-    if _user_asked_about_sentiment(user_message):
-        return rec_tickers[:5]
-    return []
-
-
-def _format_sentiment_context(ticker_results: dict[str, SentimentResult]) -> str:
-    """Pack precise marketaux numbers + article URLs into the LLM system block."""
-    if not ticker_results:
-        return ""
-    lines = ["[News sentiment — EXACT numbers, cite these when the user asks]"]
-    for ticker, result in ticker_results.items():
-        if result.article_count == 0:
-            lines.append(f"- {ticker}: no articles returned (score 0.000, neutral).")
-            continue
-        lines.append(
-            f"- {ticker}: avg sentiment {result.avg_score:+.3f} "
-            f"({result.label}) across {result.article_count} article"
-            f"{'s' if result.article_count != 1 else ''}:"
-        )
-        for article in getattr(result, "articles", ()) or ():
-            date = (article.published_at or "")[:10]
-            lines.append(
-                f"    • {article.title} ({article.source or 'unknown source'}, "
-                f"{date}, score {article.score:+.2f}) {article.url}"
-            )
-    return "\n".join(lines)
-
-
-def _goal_materially_changed(before: InvestmentGoal, after: InvestmentGoal) -> bool:
-    """True when a re-recommendation would produce different results."""
-    return (
-        before.target_annual_return_pct != after.target_annual_return_pct
-        or before.max_volatility_pct   != after.max_volatility_pct
-        or before.sectors              != after.sectors
-        or before.max_recommendations  != after.max_recommendations
-        or before.risk_preference      != after.risk_preference
-    )
 
 
 class LLMUnavailableError(RuntimeError):
@@ -414,12 +109,12 @@ class AssistantState:
     goal: InvestmentGoal = field(default_factory=InvestmentGoal)
     messages: list[dict] = field(default_factory=list)
     custom_tickers: tuple[str, ...] = ()  # optional override, mainly for tests
-    # Set once we've delivered recommendations — after that, further user
-    # messages go through chat/refine mode instead of re-running the pipeline.
+    whole_market: bool = False            # search the full S&P 500, not just the sector lists
     has_recommended: bool = False
     last_recommendations: list[Recommendation] = field(default_factory=list)
-    # Username of the signed-in user — set by the UI when a session starts, so
-    # the assistant can look up their portfolio for context. Empty in tests.
+    shown_tickers: set[str] = field(default_factory=set)  # so "show me others" gives new ones
+    # Stocks the conversation was last about, so "get me the articles" works.
+    topic: list[str] = field(default_factory=list)
     username: str = ""
 
 
@@ -428,9 +123,53 @@ class AssistantReply:
     message: str
     recommendations: list[Recommendation] = field(default_factory=list)
     no_perfect_match: bool = False
-    # Per-ticker marketaux results from this turn — used by the UI to render
-    # an "articles used" expander. Empty on non-sentiment turns.
-    sentiment: dict[str, SentimentResult] = field(default_factory=dict)
+    # Match scores only mean something when the user set a target to match.
+    has_targets: bool = False
+    news: dict[str, TickerNews] = field(default_factory=dict)
+    sparklines: dict[str, list[float]] = field(default_factory=dict)
+
+
+def _name(ticker: str) -> str:
+    return COMPANY_NAMES.get(ticker, ticker)
+
+
+def _has_targets(goal: InvestmentGoal) -> bool:
+    return any(
+        v is not None
+        for v in (goal.target_annual_return_pct, goal.max_volatility_pct, goal.risk_preference)
+    )
+
+
+def _describe_goal(goal: InvestmentGoal) -> str:
+    bits = []
+    if goal.target_annual_return_pct is not None:
+        bits.append(f"return target {goal.target_annual_return_pct:g}% a year")
+    if goal.max_volatility_pct is not None:
+        bits.append(f"volatility limit {goal.max_volatility_pct:g}%")
+    if goal.risk_preference:
+        bits.append(f"{goal.risk_preference} risk")
+    if goal.sectors:
+        everything = set(goal.sectors) == set(PREDEFINED_UNIVERSES)
+        bits.append("all sectors" if everything else f"sectors: {', '.join(goal.sectors)}")
+    return "; ".join(bits) or "nothing yet"
+
+
+def _describe_pick(rec_stock, match: float, goal: InvestmentGoal) -> str:
+    show_match = _has_targets(goal)
+    # Name the list the user asked for: Google is in this app's Tech list even
+    # though the S&P files it under Communications.
+    sector = next(
+        (s for s in goal.sectors or [] if rec_stock.ticker in PREDEFINED_UNIVERSES.get(s, [])),
+        _SECTOR_OF.get(rec_stock.ticker),
+    )
+    line = (
+        f"- {_name(rec_stock.ticker)} ({rec_stock.ticker})"
+        f"{', ' + sector if sector else ''}: "
+        f"1-year return {rec_stock.features.get('returns', 0) * 100:+.1f}%, "
+        f"volatility {rec_stock.features.get('volatility', 0) * 100:.1f}%, "
+        f"{rec_stock.risk_label.value}"
+    )
+    return line + (f", match {match:.0f}/100" if show_match else "")
 
 
 class InvestmentAssistant:
@@ -446,277 +185,235 @@ class InvestmentAssistant:
     def new_state(self) -> AssistantState:
         return AssistantState()
 
-    def handle_message(self, state: AssistantState, user_message: str) -> AssistantReply:
-        state.messages.append({"role": "user", "content": user_message})
+    def handle_message(
+        self,
+        state: AssistantState,
+        user_message: str,
+        *,
+        on_text: Callable[[str], None] | None = None,
+        on_status: Callable[[str], None] | None = None,
+    ) -> AssistantReply:
+        """Answer one message. `on_text` and `on_status` let the page show progress."""
+        status = on_status or (lambda _text: None)
+        turn = {"role": "user", "content": user_message}
+        # A turn interrupted by a page refresh is retried with the same message.
+        if not state.messages or state.messages[-1] != turn:
+            state.messages.append(turn)
 
-        prev_goal = replace(state.goal)
-        try:
-            state.goal = self._parser.update(state.goal, state.messages)
-        except UserInputError:
-            # LLM returned non-JSON — usually means the user asked a general
-            # finance question, not a goal update. Keep goal as-is and let
-            # the gathering/chat response answer the question naturally.
-            pass
-        except Exception as exc:
-            # Groq 400 ("Failed to generate JSON") is the same scenario — the
-            # model declined to produce JSON because the user wasn't talking
-            # about their goal. Skip quietly; the chat path will handle it.
-            if "json" in str(exc).lower() or "400" in str(exc):
-                pass
+        plan = self._plan(state)
+        before = replace(state.goal)
+        if plan.intent != "answer":
+            merge_goal(state.goal, plan.goal_data)
+
+        if self._wants_picks(state, plan, before, user_message):
+            if plan.any_sector or (not state.goal.sectors and _NO_PREFERENCE.search(user_message)):
+                state.goal.sectors = sorted(PREDEFINED_UNIVERSES)
+                state.whole_market = True
+            elif plan.goal_data.get("sectors"):
+                state.whole_market = False
+            if not state.goal.sectors:
+                return self._ask_for_sector(state, on_text)
+            if state.goal.max_recommendations is None:
+                state.goal.max_recommendations = 5
+            if state.has_recommended and state.goal == before:
+                exclude = set(state.shown_tickers)  # same request again: show new ones
             else:
-                raise LLMUnavailableError(f"Goal parser failed: {exc}") from exc
+                exclude = set()
+            return self._recommend(state, exclude, on_text, status)
+        return self._answer(state, plan, user_message, on_text, status)
 
-        # Follow-up mode: we've already given a shortlist. Only re-run the
-        # pipeline if the user *actually* changed a constraint — otherwise
-        # treat it as chat so "just chat with me" doesn't spam the same stocks.
+    # ---- understanding the message ------------------------------------
+
+    def _plan(self, state: AssistantState) -> TurnPlan:
+        recent = [
+            {**m, "content": m["content"][:700]} for m in state.messages[-6:]
+        ]
+        if state.last_recommendations:
+            picks = ", ".join(r.stock.ticker for r in state.last_recommendations)
+            recent.insert(0, {"role": "system", "content": f"Picks already given: {picks}"})
+        try:
+            return self._parser.plan(recent)
+        except UserInputError:
+            return TurnPlan()  # unreadable plan: fall back to the rules below
+        except Exception as exc:
+            if "json" in str(exc).lower() or re.search(r"\b400\b", str(exc)):
+                return TurnPlan()
+            raise LLMUnavailableError(f"Goal parser failed: {exc}") from exc
+
+    @staticmethod
+    def _wants_picks(state, plan: TurnPlan, before: InvestmentGoal, message: str) -> bool:
+        if plan.intent is not None:
+            return plan.intent == "recommend"
+        # No clear intent. A question never triggers picks; otherwise go by
+        # whether the user gave the engine something new to work with.
+        if "?" in message:
+            return False
         if state.has_recommended:
-            if _goal_materially_changed(prev_goal, state.goal):
-                return self._recommend(state)
-            return self._chat(state)
+            return state.goal != before
+        return bool(state.goal.sectors) or _NO_PREFERENCE.search(message) is not None
 
-        # No-preference fallback: when the user says "any" / "idk" / "just pick"
-        # / "sec data" and we still have no sectors, use the FULL universe so
-        # the engine can run. The user still saw the sector question — they
-        # chose not to answer, which is a valid answer.
-        #
-        # We also inject the FULL S&P 500 via SPY's holdings here so the
-        # assistant draws from the same pool the Recommender tab does when
-        # a user picks "SPY" there — results now line up across both tabs.
-        if not state.goal.sectors and _user_wants_any_sector(user_message):
-            state.goal.sectors = sorted(PREDEFINED_UNIVERSES.keys())
-            # Pull in the full S&P 500 as custom tickers so the universe
-            # matches the Recommender's "SPY" selection.
-            from finance_dashboard.recommender.universe import ETF_FALLBACK_HOLDINGS
-            spy = tuple(ETF_FALLBACK_HOLDINGS.get("SPY", ()))
-            if spy:
-                state.custom_tickers = tuple(dict.fromkeys(state.custom_tickers + spy))
+    @staticmethod
+    def _targets(state: AssistantState, plan: TurnPlan, message: str) -> tuple[list[str], set[str]]:
+        """Which stocks to look up, and what about them."""
+        tickers = [t for t in dict.fromkeys(plan.tickers) if t in _KNOWN_TICKERS]
+        needs = set(plan.needs)
+        if plan.intent is None:
+            picks = [r.stock.ticker for r in state.last_recommendations]
+            if _NEWS_WORDS.search(message):
+                needs.add("news")
+            if _FINANCIAL_WORDS.search(message):
+                needs.add("financials")
+            if needs:
+                named = mentioned_tickers(message, list(dict.fromkeys(picks + list(POPULAR_TICKERS))))
+                named = [t for t in picks if t in message] or named
+                tickers = named or picks[:1 if needs == {"financials"} else _MAX_NEWS]
+        if not tickers and _MARKET_QUESTION.search(message):
+            tickers = list(_MARKET_ETFS)
+        if set(tickers) >= {"SPY", "QQQ", "DIA"}:
+            needs.add("price")
+        if tickers:
+            state.topic = tickers
+        elif needs and plan.intent == "answer" and not plan.tickers:
+            tickers = state.topic
+        return tickers, needs
 
-        # Count defaults to 5 whenever the user hasn't picked one — matches the
-        # old UX where users who skip "how many?" still get a shortlist. Done
-        # pre-recommend so state.goal reflects it for the UI/tests.
-        if state.goal.sectors and state.goal.max_recommendations is None:
-            state.goal.max_recommendations = 5
+    # ---- answering ----------------------------------------------------
 
-        if state.goal.is_complete():
-            return self._recommend(state)
+    def _answer(self, state, plan, message, on_text, status) -> AssistantReply:
+        tickers, needs = self._targets(state, plan, message)
+        news: dict[str, TickerNews] = {}
+        live: list[str] = []
 
-        # Still gathering — compose a warm, conversational response instead of
-        # reading a hardcoded question off the list. Falls back to the scripted
-        # question only if the LLM composer fails (so the flow never stalls).
-        return self._compose_gathering_response(state)
+        unknown = [t for t in dict.fromkeys(plan.tickers) if t not in _KNOWN_TICKERS]
+        if unknown and needs:
+            live.append(f"NOT AVAILABLE in this app, so nothing was looked up: {', '.join(unknown)}.")
+        if "news" in needs and tickers:
+            status(f"Reading the news on {', '.join(_name(t) for t in tickers[:_MAX_NEWS])}")
+            news = {t: fetch_news(t) for t in tickers[:_MAX_NEWS]}
+            live.append(news_context(news))
+        if "financials" in needs and tickers:
+            status(f"Reading SEC filings for {', '.join(_name(t) for t in tickers[:_MAX_FINANCIALS])}")
+            live.extend(financials_summary(t) for t in tickers[:_MAX_FINANCIALS])
+        if "price" in needs and tickers:
+            status("Checking prices")
+            live.append(price_context(tickers[:_MAX_PRICES]))
 
-    def _compose_gathering_response(self, state: AssistantState) -> AssistantReply:
-        context = (
-            f"What you already know: {_describe_known(state.goal)}.\n"
-            f"Still missing: {_describe_missing(state.goal)}."
+        context = [f"The user's goal so far: {_describe_goal(state.goal)}."]
+        if state.last_recommendations:
+            context.append("Picks you already gave:\n" + "\n".join(
+                _describe_pick(r.stock, r.match_score, state.goal) for r in state.last_recommendations
+            ))
+        watchlists = get_watchlists_summary(state.username)
+        if watchlists:
+            context.append(watchlists)
+        context.append("LIVE DATA\n" + ("\n\n".join(live) if live else "Nothing was looked up for this message."))
+
+        status("Thinking")
+        text = self._write(
+            f"{ANSWER_SYSTEM}\n{APP_KNOWLEDGE}",
+            [{"role": "system", "content": "\n\n".join(context)}, *state.messages[-_HISTORY_MESSAGES:]],
+            on_text,
         )
+        return self._record(state, text, news=news)
 
-        # If the user is asking about news sentiment (even before any
-        # recommendations exist), pull marketaux data for any ticker they
-        # mentioned by name so the LLM can quote exact scores instead of
-        # saying "I don't have that info yet". Same context block format
-        # as the chat path, so the LLM already knows how to use it.
-        last_user_msg = next(
-            (m["content"] for m in reversed(state.messages) if m["role"] == "user"),
-            "",
-        )
-        gathering_sentiment: dict[str, SentimentResult] = {}
-        if _user_asked_about_sentiment(last_user_msg):
-            mentioned = mentioned_tickers(last_user_msg, POPULAR_TICKERS)[:5]
-            for ticker in mentioned:
-                try:
-                    gathering_sentiment[ticker] = fetch_sentiment(ticker)
-                except Exception:
-                    continue
-        sentiment_block = _format_sentiment_context(gathering_sentiment)
-
+    def _ask_for_sector(self, state, on_text) -> AssistantReply:
         try:
-            reply = self._llm(
-                _GATHERING_SYSTEM,
+            text = self._write(
+                f"{ANSWER_SYSTEM}\n{ASK_SECTOR}",
                 [
-                    {"role": "system", "content": APP_KNOWLEDGE},
-                    {"role": "system", "content": context},
-                    *([{"role": "system", "content": sentiment_block}] if sentiment_block else []),
-                    *state.messages[-8:],
+                    {"role": "system", "content": (
+                        f"Known so far: {_describe_goal(state.goal)}. "
+                        f"Sectors available: {', '.join(PREDEFINED_UNIVERSES)}."
+                    )},
+                    *state.messages[-_HISTORY_MESSAGES:],
                 ],
+                on_text,
             )
-            if not reply.strip():
-                raise RuntimeError("empty response")
-            # Carry any sentiment we fetched into the reply so the UI can
-            # render the per-ticker article expanders, same as _chat does.
-            state.messages.append({"role": "assistant", "content": reply.strip()})
-            return AssistantReply(message=reply.strip(), sentiment=gathering_sentiment)
-        except Exception:
-            # Composer failed — fall back to the scripted next question so we
-            # never leave the user with nothing.
-            fallback = next_missing_question(state.goal) or "What else should I know?"
-            return self._record(state, fallback)
+        except LLMUnavailableError:
+            text = next_missing_question(replace(state.goal, target_annual_return_pct=0, max_volatility_pct=0))
+        return self._record(state, text)
 
-    def _chat(self, state: AssistantState) -> AssistantReply:
-        """Conversational follow-up after recommendations exist — no re-recommend."""
-        goal = state.goal
-        summary = (
-            f"User's goal: target return {goal.target_annual_return_pct}%, "
-            f"max volatility {goal.max_volatility_pct}%, sectors {goal.sectors}, "
-            f"top {goal.max_recommendations}.\n"
-            f"Already recommended: "
-            + ", ".join(
-                f"{r.stock.ticker} "
-                f"(match {r.match_score:.0f}, "
-                f"return {r.stock.features.get('returns', 0) * 100:+.1f}%, "
-                f"vol {r.stock.features.get('volatility', 0) * 100:.1f}%)"
-                for r in state.last_recommendations
-            )
-            + "."
-        )
-
-        # If the user's latest turn is about fundamentals (or names a specific
-        # stock), fetch SEC data for the relevant ticker(s) so the LLM can do
-        # real fundamental analysis instead of guessing from memory.
-        last_user_msg = next(
-            (m["content"] for m in reversed(state.messages) if m["role"] == "user"),
-            "",
-        )
-        sec_tickers = _tickers_for_sec_context(last_user_msg, state.last_recommendations)
-        sec_blocks = [financials_summary(t) for t in sec_tickers]
-        sec_context = ""
-        if sec_blocks:
-            sec_context = "[SEC context — use this for fundamental analysis]\n" + "\n\n".join(sec_blocks)
-
-        # Fresh sentiment pull when the user asks about news / sentiment.
-        sent_tickers = _tickers_for_sentiment_context(last_user_msg, state.last_recommendations)
-        sentiment_results: dict[str, SentimentResult] = {}
-        for ticker in sent_tickers:
-            try:
-                sentiment_results[ticker] = fetch_sentiment(ticker)
-            except Exception:
-                continue
-        sentiment_context = _format_sentiment_context(sentiment_results)
-
-        watchlists_summary = get_watchlists_summary(state.username)
-
+    def _write(self, system: str, messages: list[dict], on_text) -> str:
+        extra = {"on_text": on_text} if on_text else {}
         try:
-            reply = self._llm(
-                _CHAT_SYSTEM,
-                [
-                    {"role": "system", "content": APP_KNOWLEDGE},
-                    {"role": "system", "content": summary},
-                    *([{"role": "system", "content":
-                        "[User's watchlists — tickers they're tracking]\n" + watchlists_summary}]
-                      if watchlists_summary else []),
-                    *([{"role": "system", "content": sec_context}] if sec_context else []),
-                    *([{"role": "system", "content": sentiment_context}] if sentiment_context else []),
-                    *state.messages[-6:],
-                ],
-            )
+            text = self._llm(system, messages, **extra).strip()
         except Exception as exc:
             raise LLMUnavailableError(f"Chat LLM failed: {exc}") from exc
+        if not text:
+            raise LLMUnavailableError("Chat LLM returned an empty reply")
+        return text
 
-        if DISCLAIMER.lower() not in reply.lower():
-            reply = f"{reply.rstrip()}\n\n_{DISCLAIMER}_"
-        state.messages.append({"role": "assistant", "content": reply})
-        return AssistantReply(message=reply, sentiment=sentiment_results)
+    # ---- picking stocks -----------------------------------------------
 
-    def _recommend(self, state: AssistantState) -> AssistantReply:
+    def _recommend(self, state, exclude: set[str], on_text, status) -> AssistantReply:
         goal = state.goal
+        custom = state.custom_tickers
+        if state.whole_market:
+            custom = tuple(dict.fromkeys(custom + tuple(ETF_FALLBACK_HOLDINGS["SPY"])))
+            status("Analyzing the S&P 500, this can take up to a minute")
+        else:
+            status(f"Analyzing {', '.join(goal.sectors)} stocks")
         try:
-            request = RecommendationRequest(
+            result = self._recommender.recommend(RecommendationRequest(
                 universes=tuple(goal.sectors),
-                custom_tickers=state.custom_tickers,
+                custom_tickers=custom,
                 features=(FeatureName.VOLATILITY, FeatureName.RETURNS),
                 strategy=StrategyName.KMEANS,
                 period="1y",
-            )
-            result = self._recommender.recommend(request)
+            ))
         except UserInputError as exc:
-            return self._record(state, f"Couldn't produce recommendations: {exc}")
+            return self._record(state, f"I couldn't pick stocks just now. {exc}")
         except Exception as exc:
-            return self._record(
-                state, f"Market data unavailable right now ({exc}). Please try again."
-            )
+            _log.warning("Picking stocks failed: %s", type(exc).__name__)
+            return self._record(state, "Market data is unavailable right now. Please try again in a minute.")
 
-        # Primary sort: match score DESC (best fit to the user's goal first).
-        # Tiebreaker: historical return DESC. When the user gave no explicit
-        # return/risk targets, every match score is equal — without a tiebreaker
-        # the stable sort would fall back to the recommender's own risk-score
-        # order (highest risk first), which surfaces the WORST picks at the top.
-        # Highest-return-first is the intuitive "best pick" for an un-constrained
-        # user, and respects match score when they DID set constraints.
+        # Best fit first. Without targets every stock fits equally, so the
+        # highest past return leads instead of the riskiest stock.
         scored = sorted(
-            [(s, score_match(s, goal)) for s in result.recommendations],
+            [(s, score_match(s, goal)) for s in result.recommendations if s.ticker not in exclude],
             key=lambda p: (-p[1], -p[0].features.get("returns", 0.0)),
         )
-        top = scored[: goal.max_recommendations or 5]
+        if not scored:
+            return self._record(
+                state, "That's every stock in those sectors. Add another sector, or ask me to search the whole S&P 500."
+            )
+        top = scored[: goal.max_recommendations]
+        targets = _has_targets(goal)
         no_perfect_match = not any(score >= 80.0 for _, score in top)
 
-        # Best-effort: pull marketaux sentiment for the shortlist so the LLM
-        # can mention how the news currently reads on each pick. Falls back
-        # silently when marketaux is unavailable (tests, missing key, 429).
-        sentiment_by_ticker = _fetch_sentiment_for_shortlist(top)
-
-        try:
-            explanation = self._explain(goal, top, no_perfect_match, sentiment_by_ticker)
-        except Exception as exc:
-            raise LLMUnavailableError(f"Explanation LLM failed: {exc}") from exc
-
-        # Ensure the disclaimer is always present, regardless of what the LLM said.
-        if DISCLAIMER.lower() not in explanation.lower():
-            explanation = f"{explanation.rstrip()}\n\n_{DISCLAIMER}_"
-
-        recommendations = [
-            Recommendation(stock=s, match_score=round(score, 1), explanation=explanation)
-            for s, score in top
+        status("Writing it up")
+        lines = [
+            f"Request: {_describe_goal(goal)}. Analyzed {len(result.recommendations)} stocks.",
+            "Picks:", *(_describe_pick(s, score, goal) for s, score in top),
         ]
-        state.messages.append({"role": "assistant", "content": explanation})
+        # Chosen here, not by the model, so a stock that crashed is never put
+        # forward without saying so.
+        best = top[0][0]
+        lead = next((s for s, _ in top if s.features.get("returns", 0) > 0), best)
+        lines.append(f"Lead with: {_name(lead.ticker)}.")
+        if best.features.get("returns", 0) < 0:
+            fell = f"{_name(best.ticker)} fell {abs(best.features['returns']) * 100:.1f}% over the past year"
+            lines.append(f"You must also say: {fell}" + (
+                ", even though it has the highest match score." if targets and lead is not best else "."
+            ))
+        if not targets:
+            lines.append(
+                "The user gave no return goal or risk level, so this is simply the highest past returns. "
+                "Say so, and that giving one would sharpen the list."
+            )
+        if no_perfect_match:
+            lines.append("None fit the request fully. Mention in the catch that these are the closest matches.")
+        text = self._write(PICKS_SYSTEM, [{"role": "user", "content": "\n".join(lines)}], on_text)
+        picks = [Recommendation(stock=s, match_score=round(score, 1), explanation=text) for s, score in top]
         state.has_recommended = True
-        state.last_recommendations = recommendations
-        return AssistantReply(
-            message=explanation,
-            recommendations=recommendations,
-            no_perfect_match=no_perfect_match,
+        state.topic = [s.ticker for s, _ in top]
+        state.last_recommendations = picks
+        state.shown_tickers |= {s.ticker for s, _ in top}
+        return self._record(
+            state, text,
+            recommendations=picks, no_perfect_match=no_perfect_match, has_targets=targets,
         )
 
-    def _explain(
-        self,
-        goal: InvestmentGoal,
-        scored: list[tuple],
-        no_perfect_match: bool,
-        sentiment_by_ticker: dict[str, SentimentResult] | None = None,
-    ) -> str:
-        sentiment_by_ticker = sentiment_by_ticker or {}
-
-        def _sentiment_fragment(ticker: str) -> str:
-            s = sentiment_by_ticker.get(ticker)
-            if not s or s.article_count == 0:
-                return ""
-            return f", news {s.label.lower()} ({s.avg_score:+.2f} across {s.article_count} article{'s' if s.article_count != 1 else ''})"
-
-        shortlist = "\n".join(
-            f"- {s.ticker}: vol={s.features.get('volatility', 0) * 100:.1f}%, "
-            f"return={s.features.get('returns', 0) * 100:.1f}%, match={score:.0f}"
-            f"{_sentiment_fragment(s.ticker)}"
-            for s, score in scored
-        )
-        warning = (
-            "\nIMPORTANT: none of these stocks meet the user's constraints closely; "
-            "show them as CLOSEST matches and note the mismatch.\n"
-            if no_perfect_match
-            else ""
-        )
-        sentiment_hint = (
-            "\nWhen a stock has news sentiment info, briefly mention whether the "
-            "recent news reads positive or negative — it's a useful tie-breaker.\n"
-            if any(s.article_count > 0 for s in sentiment_by_ticker.values())
-            else ""
-        )
-        user_msg = (
-            f"Goal: target return {goal.target_annual_return_pct}%, "
-            f"max volatility {goal.max_volatility_pct}%, "
-            f"sectors {goal.sectors}, top {goal.max_recommendations}.\n"
-            f"Shortlist:\n{shortlist}{warning}{sentiment_hint}"
-        )
-        return self._llm(_EXPLAIN_SYSTEM, [{"role": "user", "content": user_msg}])
-
-    def _record(self, state: AssistantState, message: str) -> AssistantReply:
+    def _record(self, state: AssistantState, message: str, **extra) -> AssistantReply:
         state.messages.append({"role": "assistant", "content": message})
-        return AssistantReply(message=message)
+        return AssistantReply(message=message, **extra)

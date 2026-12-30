@@ -12,6 +12,7 @@ from finance_dashboard.assistant.assistant import (
     LLMUnavailableError,
 )
 from finance_dashboard.assistant.models import InvestmentGoal
+from finance_dashboard.assistant.styles import CHAT_CSS
 from finance_dashboard.recommender.recommender import StockRecommender
 from finance_dashboard.recommender.universe import UniverseProvider
 
@@ -117,7 +118,7 @@ def test_runs_pipeline_when_goal_complete_and_returns_top_n():
     assert len(reply.recommendations) == 2
     scores = [r.match_score for r in reply.recommendations]
     assert scores == sorted(scores, reverse=True)  # sorted best-first
-    assert "historical" in reply.message.lower()  # disclaimer required
+    assert "does not guarantee future returns" in CHAT_CSS  # always shown under the input
 
 
 def test_no_stocks_pass_constraint_reports_closest_matches():

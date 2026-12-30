@@ -1,16 +1,17 @@
-"""Streamlit conversational chat UI for the investment assistant."""
+"""Streamlit chat page for the investment assistant."""
 
 from __future__ import annotations
 
 import html
-import textwrap
+import logging
+import time
 
-import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
 
 from finance_dashboard.assistant.assistant import (
     AssistantReply,
+    AssistantState,
     InvestmentAssistant,
     LLMUnavailableError,
 )
@@ -19,172 +20,314 @@ from finance_dashboard.assistant.financials import (
     fetch_company_memo,
     render_memo_markdown,
 )
+from finance_dashboard.assistant.live_data import sparklines
 from finance_dashboard.assistant.llm import get_api_key
 from finance_dashboard.assistant.models import Recommendation
+from finance_dashboard.assistant.news import TickerNews, fetch_news
+from finance_dashboard.assistant.styles import CHAT_CSS
 from finance_dashboard.auth import chats
 from finance_dashboard.auth.db import get_db
-from finance_dashboard.auth.ui import current_user, ensure_chat, is_guest, render_signin_gate
-from finance_dashboard.data import company_name, fetch_history
+from finance_dashboard.auth.ui import (
+    current_chat_id,
+    current_user,
+    ensure_chat,
+    is_guest,
+    render_signin_gate,
+)
+from finance_dashboard.data import company_name
 from finance_dashboard.recommender.models import RiskLabel
 
+_log = logging.getLogger(__name__)
+
 _STATE_KEY = "assistant_state"
-_HISTORY_KEY = "assistant_history"  # list of (role, content, recommendations|None)
+_HISTORY_KEY = "assistant_history"  # list of (role, content, AssistantReply | None)
+_PENDING_KEY = "_assistant_pending_prompt"
+_NEW_CHAT_KEY = "_assistant_new_chat"
 
-_USER_AVATAR = "👤"
-_BOT_AVATAR = "🔷"
-
-_RISK_CHIP_CLASS = {
-    RiskLabel.LOW: "chip low",
-    RiskLabel.MEDIUM: "chip med",
-    RiskLabel.HIGH_POSITIVE: "chip high",
-    RiskLabel.HIGH_NEGATIVE: "chip high",
+_GREEN, _RED, _AMBER = "#00E676", "#FF3B30", "#FFB800"
+_RISK_DOT = {
+    RiskLabel.LOW: _GREEN,
+    RiskLabel.MEDIUM: _AMBER,
+    RiskLabel.HIGH_POSITIVE: _RED,
+    RiskLabel.HIGH_NEGATIVE: _RED,
 }
 
+_IDEAS = [
+    "Pick 5 stocks for me with moderate risk",
+    "What's the latest news on Nvidia?",
+    "How is the risk score calculated?",
+    "How are the markets doing?",
+]
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def _sparkline_html(ticker: str) -> str | None:
-    """Render a small 1y price sparkline as an inline SVG-like plotly figure."""
+
+# ---- session -----------------------------------------------------------
+
+
+def _session() -> tuple[InvestmentAssistant, AssistantState]:
+    if _STATE_KEY not in st.session_state:
+        assistant = InvestmentAssistant()
+        st.session_state[_STATE_KEY] = (assistant, assistant.new_state())
+        st.session_state[_HISTORY_KEY] = []
+        st.session_state.pop(_PENDING_KEY, None)
+    assistant, state = st.session_state[_STATE_KEY]
+    state.username = current_user() or ""
+    return assistant, state
+
+
+def _save(role: str, content: str) -> None:
+    """Store a message in the user's saved chats. Failing must not break the chat."""
+    db, username = get_db(), current_user()
+    if db is None or not username:
+        return
     try:
-        prices = fetch_history((ticker,), "1y")
-    except Exception:
-        return None
-    if prices is None or prices.empty or ticker not in prices.columns:
-        return None
-    series = prices[ticker].dropna()
-    if series.empty:
-        return None
-    # Sparkline direction is semantic (up = green, down = red) — always fixed.
-    color = "#00E676" if series.iloc[-1] >= series.iloc[0] else "#FF3B30"
-    fig = go.Figure(go.Scatter(x=series.index, y=series.values, mode="lines",
-                               line=dict(color=color, width=1.6), hoverinfo="skip"))
-    fig.update_layout(
-        margin=dict(l=0, r=0, t=0, b=0), height=54,
-        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        xaxis=dict(visible=False), yaxis=dict(visible=False),
-        showlegend=False,
+        if current_chat_id() is None:
+            st.session_state[_NEW_CHAT_KEY] = True
+        chat_id = ensure_chat(db, username, first_message=content)
+        chats.append_message(db, username, chat_id, role=role, content=content)
+    except Exception as exc:
+        _log.warning("Saving chat message failed: %s", type(exc).__name__)
+
+
+def _submit(text: str) -> None:
+    st.session_state[_HISTORY_KEY].append(("user", text, None))
+    st.session_state[_PENDING_KEY] = text
+    _save("user", text)
+
+
+# ---- pieces of a reply -------------------------------------------------
+
+
+def _markdown(text: str) -> str:
+    # Streamlit reads $...$ as a formula, which garbles "from $20 to $30".
+    return text.replace("\\$", "$").replace("$", "\\$")
+
+
+def _sparkline_svg(values: list[float]) -> str:
+    if len(values) < 2:
+        return ""
+    low, high = min(values), max(values)
+    span = (high - low) or 1.0
+    points = " ".join(
+        f"{i / (len(values) - 1) * 100:.1f},{22 - (v - low) / span * 20:.1f}" for i, v in enumerate(values)
     )
-    return fig
+    color = _GREEN if values[-1] >= values[0] else _RED
+    return (
+        f'<svg viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><polyline points="{points}" '
+        f'fill="none" stroke="{color}" stroke-width="1.5" vector-effect="non-scaling-stroke"/></svg>'
+    )
+
+
+def pick_row_html(rec: Recommendation, spark: list[float], show_match: bool) -> str:
+    stock = rec.stock
+    returns = stock.features.get("returns", 0) * 100
+    volatility = stock.features.get("volatility", 0) * 100
+    match = f"Match {rec.match_score:.0f}/100 · " if show_match else ""
+    return (
+        '<div class="pick">'
+        f'<div class="who"><b>{html.escape(stock.ticker)}</b>{html.escape(company_name(stock.ticker) or "")}'
+        f"<small>{match}Volatility {volatility:.0f}%</small></div>"
+        f'<div class="spark">{_sparkline_svg(spark)}</div>'
+        f'<div class="num" style="color:{_GREEN if returns >= 0 else _RED}">{returns:+.1f}%<small>1 year</small></div>'
+        f'<div class="risk" style="--dot:{_RISK_DOT.get(stock.risk_label, "#8A929C")}">'
+        f"{html.escape(stock.risk_label.value.replace('High Risk (', 'High (').replace(' Risk', ' risk'))}</div>"
+        "</div>"
+    )
+
+
+def articles_html(news: TickerNews) -> str:
+    rows = []
+    for a in news.articles:
+        title = html.escape(a.title)
+        if a.url.startswith(("https://", "http://")):
+            title = f'<a href="{html.escape(a.url, quote=True)}" target="_blank" rel="noopener noreferrer">{title}</a>'
+        meta = [a.source, a.date] + ([f"score {a.score:+.2f}"] if a.score is not None else [])
+        rows.append(f'<div class="article">{title}<small>{html.escape(" · ".join(m for m in meta if m))}</small></div>')
+    note = f'<div class="news-note">{html.escape(news.note)}</div>' if news.note else ""
+    return f"<div>{note}{''.join(rows)}</div>".replace("\n", " ")
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def _cached_memo_markdown(ticker: str) -> str:
+def _memo_markdown(ticker: str) -> str:
     return render_memo_markdown(fetch_company_memo(ticker))
 
 
-def _init_state() -> InvestmentAssistant:
-    if _STATE_KEY not in st.session_state:
-        assistant = InvestmentAssistant()
-        state = assistant.new_state()
-        state.username = current_user() or ""
-        st.session_state[_STATE_KEY] = (assistant, state)
-        st.session_state[_HISTORY_KEY] = [
-            (
-                "assistant",
-                "Hey! I'm here to help you figure out what fits your investing style — "
-                "no jargon, no rush. What are you hoping to get out of this? "
-                "Growing your money for the long haul, saving for something specific, "
-                "or just curious to see what's out there?",
-                None,
-            )
-        ]
-    return st.session_state[_STATE_KEY][0]
-
-
-def _render_card(rank: int, rec: Recommendation) -> None:
-    stock = rec.stock
-    ticker = stock.ticker
-    name = company_name(ticker) or ""
-    returns = stock.features.get("returns", 0) * 100
-    volatility = stock.features.get("volatility", 0) * 100
-    risk_chip = _RISK_CHIP_CLASS.get(stock.risk_label, "chip")
-    ret_class = "chip pos" if returns >= 0 else "chip neg"
-    rank_html = '<span class="rec-rank">★ TOP MATCH</span>' if rank == 1 else ""
-
-    card_html = textwrap.dedent(
-        f"""\
-        <div class="rec-card">
-        <div class="rec-header">{rank_html}<span class="rec-ticker">{html.escape(ticker)}</span><span class="rec-name">{html.escape(name)}</span></div>
-        <div class="match-bar"><span class="label">Match score</span><span class="track"><span class="fill" style="width:{rec.match_score:.0f}%"></span></span><span class="val">{rec.match_score:.0f}</span></div>
-        <div class="chip-row"><span class="{ret_class}">Return {returns:+.1f}%</span><span class="chip">Volatility {volatility:.1f}%</span><span class="{risk_chip}">{html.escape(stock.risk_label.value)}</span></div>
-        </div>
-        """
-    )
-    # Unique per-card key so the same ticker rendered across multiple chat
-    # turns doesn't collide on Streamlit's auto-generated element IDs.
-    card_key = f"{ticker}-{id(rec)}"
-    with st.container(border=True):
-        st.markdown(card_html, unsafe_allow_html=True)
-        fig = _sparkline_html(ticker)
-        if fig is not None:
-            st.plotly_chart(
-                fig,
-                use_container_width=True,
-                config={"displayModeBar": False},
-                key=f"spark-{card_key}",
-            )
-
-        with st.expander(f"📄 SEC financials — {ticker}"):
-            with st.spinner(f"Fetching {ticker} from SEC EDGAR…"):
-                try:
-                    st.markdown(_cached_memo_markdown(ticker))
-                except FinancialsUnavailableError as exc:
-                    st.error(str(exc))
-
-
-def _render_recommendations(reply: AssistantReply) -> None:
-    if reply.recommendations:
-        if reply.no_perfect_match:
-            st.warning("No stocks fully match your constraints — showing the closest matches.")
-        for i, rec in enumerate(reply.recommendations, start=1):
-            _render_card(i, rec)
-    # Sentiment answers (no new recommendations) still get their article list.
-    _render_sentiment_articles(reply)
-
-
-def _render_sentiment_articles(reply: AssistantReply) -> None:
-    """One expander per ticker with the exact articles behind the sentiment
-    number — same pattern as the Recommender tab's sentiment panel."""
-    sentiment = getattr(reply, "sentiment", None) or {}
-    if not sentiment:
-        return
-    st.markdown("#### News sentiment sources")
-    for ticker, result in sentiment.items():
-        articles = getattr(result, "articles", ()) or ()
-        header = (
-            f"**{ticker}** · {result.label} ({result.avg_score:+.3f}) · "
-            f"{result.article_count} article"
-            f"{'s' if result.article_count != 1 else ''}"
+def _render_picks(reply: AssistantReply, turn: int) -> None:
+    picks = reply.recommendations
+    with st.expander(f"View {len(picks)} pick{'s' if len(picks) != 1 else ''}"):
+        st.markdown(
+            "<div>" + "".join(
+                pick_row_html(r, reply.sparklines.get(r.stock.ticker, []), reply.has_targets) for r in picks
+            ) + "</div>",
+            unsafe_allow_html=True,
         )
-        with st.expander(header):
-            if not articles:
-                st.caption("No articles were returned by marketaux for this ticker.")
-                continue
-            for article in articles:
-                meta_bits: list[str] = []
-                if article.source:
-                    meta_bits.append(article.source)
-                if article.published_at:
-                    meta_bits.append(article.published_at[:10])
-                meta_bits.append(f"score {article.score:+.3f}")
-                meta = " · ".join(meta_bits)
-                title_md = (
-                    f"**[{article.title}]({article.url})**"
-                    if article.url else f"**{article.title}**"
-                )
-                st.markdown(f"{title_md}  \n_{meta}_")
-                if article.description:
-                    st.caption(article.description)
-                st.divider()
+        # Loaded on demand: filings are slow and the news allowance is small.
+        ticker = st.pills(
+            "See news and SEC financials for", [r.stock.ticker for r in picks], key=f"chat-detail-{turn}"
+        )
+        if not ticker:
+            return
+        with st.spinner(f"Loading {ticker}…"):
+            if ticker not in reply.news:
+                reply.news[ticker] = fetch_news(ticker)
+            try:
+                memo = _memo_markdown(ticker)
+            except FinancialsUnavailableError as exc:
+                memo = f"SEC financials aren't available: {exc}"
+        st.markdown(articles_html(reply.news[ticker]), unsafe_allow_html=True)
+        st.markdown(_markdown(memo))
 
 
-_PENDING_PROMPT_KEY = "_assistant_pending_prompt"
+def _render_articles(reply: AssistantReply) -> None:
+    for ticker, news in reply.news.items():
+        if not news.articles:
+            continue
+        score = f" · {news.label} {news.score:+.2f}" if news.score is not None else ""
+        count = len(news.articles)
+        title = f"{count} article{'s' if count != 1 else ''} on {company_name(ticker) or ticker}{score}"
+        with st.expander(title, expanded=len(reply.news) == 1):
+            st.markdown(articles_html(news), unsafe_allow_html=True)
+
+
+def _render_reply(content: str, reply: AssistantReply | None, turn: int) -> None:
+    st.markdown(_markdown(content))
+    if reply is None:
+        return
+    if reply.recommendations:
+        _render_picks(reply, turn)
+    else:
+        _render_articles(reply)
+
+
+def _render_user(content: str) -> None:
+    text = html.escape(content).replace("\n", "<br>")
+    st.html(f'<div class="chat-user"><div>{text}</div></div>')
+
+
+def _render_welcome() -> None:
+    st.html(
+        '<div class="chat-hello"><strong>What would you like to know?</strong>'
+        "<p>Ask about a stock, the news, the market, or how anything here works.</p></div>"
+    )
+    with st.container(key="chat_ideas"):
+        for row in (_IDEAS[:2], _IDEAS[2:]):
+            for column, idea in zip(st.columns(2), row):
+                column.button(idea, key=f"idea-{idea}", on_click=_submit, args=(idea,), use_container_width=True)
+
+
+# ---- page --------------------------------------------------------------
+
+
+def _follow_newest(turn: int) -> None:
+    """Scroll to the newest message, and keep up while a reply is being written.
+
+    Runs once per message (its text only changes with `turn`). It stops as soon
+    as the reply is finished or the reader scrolls up, so opening a panel or
+    re-reading never makes the page jump.
+    """
+    components.html(
+        f"""<script>
+        // message {turn}
+        const doc = window.parent.document;
+        const box = doc.querySelector('.st-key-assistant_history');
+        if (box) {{
+          let follow = true, wasLive = false;
+          const down = () => {{ box.scrollTop = box.scrollHeight; }};
+          const stop = (e) => {{ if (e.type !== 'wheel' || e.deltaY < 0) follow = false; }};
+          box.addEventListener('wheel', stop, {{passive: true}});
+          box.addEventListener('touchmove', stop, {{passive: true}});
+          down(); [60, 200, 500].forEach(t => setTimeout(() => follow && down(), t));
+          new MutationObserver(() => {{
+            const live = !!box.querySelector('.chat-live');
+            if (follow && (live || wasLive)) down();
+            if (wasLive && !live) setTimeout(() => {{ if (follow) down(); follow = false; }}, 250);
+            wasLive = live;
+          }}).observe(box, {{childList: true, subtree: true, characterData: true}});
+        }}
+        </script>""",
+        height=0,
+    )
+
+
+def _failure_message(exc: Exception) -> str:
+    text = str(exc).lower()
+    if "429" in text or "rate limit" in text or "rate_limit" in text:
+        return "I've hit my usage limit for the moment. Give it a minute and ask again."
+    return "I couldn't reach the AI service just now. Please try again in a moment."
+
+
+def _generate(assistant: InvestmentAssistant, state: AssistantState, prompt: str, slot) -> None:
+    """Write the reply into `slot` as it arrives, then store it."""
+    last_draw = 0.0
+
+    def show_status(text: str) -> None:
+        slot.html(f'<div class="chat-status chat-live"><i></i>{html.escape(text)}…</div>')
+
+    def show_text(text: str) -> None:
+        nonlocal last_draw
+        if time.monotonic() - last_draw > 0.05:  # smooth, without flooding the browser
+            last_draw = time.monotonic()
+            slot.markdown(_markdown(text) + ' <span class="chat-live"></span>', unsafe_allow_html=True)
+
+    show_status("Thinking")
+    try:
+        reply = assistant.handle_message(state, prompt, on_text=show_text, on_status=show_status)
+        if reply.recommendations:
+            reply.sparklines = sparklines([r.stock.ticker for r in reply.recommendations])
+        message = reply.message
+    except LLMUnavailableError as exc:
+        _log.warning("Assistant failed: %s", type(exc.__cause__ or exc).__name__)
+        reply, message = None, _failure_message(exc)
+
+    st.session_state[_HISTORY_KEY].append(("assistant", message, reply))
+    st.session_state.pop(_PENDING_KEY, None)
+    _save("assistant", message)
+
+
+@st.fragment
+def _chat() -> None:
+    """The chat reruns on its own, so sending a message doesn't reload every tab."""
+    st.html(CHAT_CSS)
+    assistant, state = _session()
+    typed = st.chat_input("Ask about a stock, the market, or this app", key="assistant_input")
+    if typed and typed.strip():
+        _submit(typed.strip())
+
+    history = st.session_state[_HISTORY_KEY]
+    pending = st.session_state.get(_PENDING_KEY)
+    with st.container(height=620, border=False, key="assistant_history"):
+        # A placeholder, so the suggestions vanish as soon as a message is sent.
+        welcome = st.empty()
+        if not history:
+            with welcome.container():
+                _render_welcome()
+        for turn, (role, content, reply) in enumerate(history):
+            if role == "user":
+                _render_user(content)
+            else:
+                # Same nesting as a reply being written below. Otherwise the first
+                # click inside it would rebuild it and fold an open panel shut.
+                with st.container(key=f"chat-bot-{turn}"):
+                    with st.empty().container():
+                        _render_reply(content, reply, turn)
+        if pending:
+            turn = len(history)
+            with st.container(key=f"chat-bot-{turn}"):
+                slot = st.empty()
+
+    _follow_newest(len(history) + bool(pending) if pending else len(history))
+    if not pending:
+        return
+
+    _generate(assistant, state, pending, slot)
+    if st.session_state.pop(_NEW_CHAT_KEY, False):
+        st.rerun()  # full reload once, so the new chat shows up in the sidebar
+    with slot.container():
+        _render_reply(*history[-1][1:], turn)
 
 
 def render_assistant_tab() -> None:
-    # The Investment Assistant is LOCKED for guests — it burns Groq API
-    # credits per message and relies on the signed-in user's chat history
-    # and preferences, so sign-in is mandatory. The gate reads like a
-    # normal sign-in page; no "trial" language.
+    # Locked for guests: every message costs API credits, and the chat relies
+    # on the signed-in user's saved chats and watchlists.
     if is_guest():
         render_signin_gate(
             headline="Sign in to use the Investment Assistant",
@@ -193,129 +336,10 @@ def render_assistant_tab() -> None:
         )
         return
 
-    st.markdown(
-        "Chat with an AI assistant that asks about your goals, then uses the "
-        "recommender's real calculations to suggest matching stocks."
-    )
-
     if not get_api_key():
         st.error(
             "**Groq API key missing.** Add `GROQ_API_KEY = \"gsk_...\"` to "
-            "`.streamlit/secrets.toml`, then rerun the app. Chat is disabled "
-            "until then to prevent hallucinated advice."
+            "`.streamlit/secrets.toml`, then rerun the app."
         )
         return
-
-    assistant = _init_state()
-    _, state = st.session_state[_STATE_KEY]
-
-    # 1) Render the full chat history + any pending turn INSIDE a scrollable
-    #    container so new messages pin at the bottom while older ones scroll
-    #    off the top — Claude-style behavior. The chat_input below sits
-    #    outside the scroll area, fixed to the viewport bottom by its own CSS.
-    #    height=620 only makes the box scrollable; app.py's CSS sets the real
-    #    height from the window so messages never sit behind the chat input.
-    pending = st.session_state.get(_PENDING_PROMPT_KEY)
-    with st.container(height=620, border=False, key="assistant_history"):
-        for role, content, reply in st.session_state[_HISTORY_KEY]:
-            avatar = _USER_AVATAR if role == "user" else _BOT_AVATAR
-            with st.chat_message(role, avatar=avatar):
-                st.markdown(content)
-                if reply is not None:
-                    _render_recommendations(reply)
-
-        # Pending turn: user just hit Enter but the LLM hasn't replied yet.
-        # Render their message + typing dots as the LAST items in the scroll
-        # container so the view auto-scrolls to show them.
-        if pending:
-            with st.chat_message("user", avatar=_USER_AVATAR):
-                st.markdown(pending)
-            with st.chat_message("assistant", avatar=_BOT_AVATAR):
-                st.markdown(
-                    '<div class="typing-indicator"><span></span><span></span><span></span></div>',
-                    unsafe_allow_html=True,
-                )
-
-    # Auto-scroll the chat history to its bottom after each rerun so the
-    # newest message always lands in view. Runs in an iframe (components.html)
-    # that reaches up to window.parent.document to find the real container —
-    # Streamlit's st.container(height=) renders as a stVerticalBlock with
-    # overflow-y: auto. We retry with setTimeout and MutationObserver so late
-    # content (plotly sparklines, LLM reply) still triggers a scroll.
-    components.html(
-        """
-        <script>
-          const doc = window.parent.document;
-          function findScroller() {
-            const box = doc.querySelector('.st-key-assistant_history');
-            if (!box) return null;
-            for (const el of [box, box.parentElement, ...box.querySelectorAll('*')]) {
-              const cs = window.parent.getComputedStyle(el);
-              if (cs.overflowY === 'auto') return el;
-            }
-            return null;
-          }
-          function scrollNow() {
-            const s = findScroller();
-            if (s) s.scrollTop = s.scrollHeight;
-          }
-          // Immediate + retries for anything that renders a beat late.
-          scrollNow();
-          [50, 150, 400, 800].forEach(t => setTimeout(scrollNow, t));
-          // Watch for DOM mutations inside the scroller (LLM streams, cards,
-          // sparklines added asynchronously) and re-scroll on each.
-          const target = findScroller();
-          if (target) {
-            new MutationObserver(() => { target.scrollTop = target.scrollHeight; })
-              .observe(target, { childList: true, subtree: true });
-          }
-        </script>
-        """,
-        height=0,
-    )
-
-    # Chat input stays outside the scroll container, pinned to the viewport
-    # bottom by its own fixed-position CSS in app.py.
-    prompt = st.chat_input("Type your answer or ask a follow-up…")
-    if prompt and not pending:
-        # Stash the prompt and rerun to display it immediately — the next
-        # render will take the "pending" branch above and show user+dots.
-        st.session_state[_PENDING_PROMPT_KEY] = prompt
-        st.rerun()
-
-    if not pending:
-        return
-
-    # 4) Pending path: generate the reply, persist both messages, drop the
-    #    pending marker, and rerun so the full history replays cleanly.
-    st.session_state[_HISTORY_KEY].append(("user", pending, None))
-    db = get_db()
-    username = current_user()
-    chat_id = ensure_chat(db, username, first_message=pending) if (db is not None and username) else None
-    if db is not None and username and chat_id is not None:
-        try:
-            chats.append_message(db, username, chat_id, role="user", content=pending)
-        except Exception:
-            pass  # persistence failure must not break the chat itself
-
-    try:
-        reply = assistant.handle_message(state, pending)
-    except LLMUnavailableError as exc:
-        message = f"⚠️ The AI service failed: {exc}. Please try again."
-        st.session_state[_HISTORY_KEY].append(("assistant", message, None))
-        if db is not None and username and chat_id is not None:
-            try:
-                chats.append_message(db, username, chat_id, role="assistant", content=message)
-            except Exception:
-                pass
-        st.session_state.pop(_PENDING_PROMPT_KEY, None)
-        st.rerun()
-
-    st.session_state[_HISTORY_KEY].append(("assistant", reply.message, reply))
-    if db is not None and username and chat_id is not None:
-        try:
-            chats.append_message(db, username, chat_id, role="assistant", content=reply.message)
-        except Exception:
-            pass
-    st.session_state.pop(_PENDING_PROMPT_KEY, None)
-    st.rerun()
+    _chat()

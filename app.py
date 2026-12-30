@@ -295,7 +295,7 @@ def main() -> None:
         .stApp { background: #000000; color: #E8ECEF; font-feature-settings: "ss01", "cv11"; }
 
         /* Tabular figures on any numeric surface — clean alignment without a coding feel. */
-        .number, .ticker, .kpi-value, .rec-ticker, .match-bar .val,
+        .number, .ticker, .kpi-value, .rec-ticker,
         .stDataFrame [role="gridcell"], .stDataFrame [role="columnheader"] {
             font-variant-numeric: tabular-nums;
         }
@@ -581,18 +581,6 @@ def main() -> None:
         .chip.med   { background:rgba(255,184,0,0.1); color:#FFB800; border-color:rgba(255,184,0,0.3); }
         .chip.high  { background:color-mix(in srgb, #FF3B30 12%, transparent); color:#FF3B30; border-color:color-mix(in srgb, #FF3B30 30%, transparent); }
 
-        /* Match-score bar — sharper */
-        .match-bar { display:flex; align-items:center; gap:0.6rem; margin:0.25rem 0 0.4rem; }
-        .match-bar .label { font-size:0.65rem; color:#6B7280; min-width:85px;
-                            letter-spacing:0.1em; text-transform:uppercase;
-                            font-family:"Inter", sans-serif; font-weight:600; }
-        .match-bar .track { flex:1; height:4px; background:#151820; border-radius:0;
-                            border:1px solid #1E2027; overflow:hidden; }
-        .match-bar .fill  { height:100%; background:var(--accent, #3B82F6); }
-        .match-bar .val   { font-size:0.9rem; color:#E8ECEF; font-weight:700;
-                            min-width:38px; text-align:right;
-                            font-family:"Inter", sans-serif; }
-
         /* === DATAFRAMES === */
         .stDataFrame { border:1px solid #1E2027; border-radius:2px; }
         .stDataFrame [role="columnheader"] {
@@ -601,135 +589,12 @@ def main() -> None:
             text-transform:uppercase !important; font-weight:600 !important;
         }
 
-        /* === CHAT === */
-        /* === CHAT: Claude/ChatGPT-style — AI unboxed, user in a subtle card. === */
-        [data-testid="stChatMessage"] {
-            background:transparent !important;
-            border:none !important;
-            padding:0.4rem 0 !important;
-            margin-bottom:1rem !important;
-            gap:0.9rem !important;
-        }
-        /* User bubble: subtle contrast — clearly a "you said" card. */
-        [data-testid="stChatMessage"]:has([aria-label="Chat message from user"]) {
-            background:#151A22 !important;
-            border:1px solid #262A33 !important;
-            border-radius:14px !important;
-            padding:0.9rem 1.15rem !important;
-        }
-        /* AI message: prose flows freely — no card, more breathing room. */
-        [data-testid="stChatMessage"]:has([aria-label="Chat message from assistant"]) [data-testid="stMarkdownContainer"] p {
-            line-height:1.6 !important;
-            margin-bottom:0.6rem !important;
-        }
-
-        /* === CHAT INPUT: pinned to the viewport bottom, full width ===
-           Fixed positioning so it stays put while content scrolls above.
-           left:0, right:0 so it stretches edge-to-edge (beside the sidebar
-           when that is open, see below). z-index 60 keeps
-           it above everything, including the st.container scroll box. */
-        html body [data-testid="stChatInput"] {
-            position:fixed !important;
-            bottom:0 !important;
-            left:0 !important;
-            right:0 !important;
-            width:100% !important;
-            background:#000000 !important;
-            padding:1rem 1.5rem 1.5rem !important;
-            z-index:60 !important;
-            border-top:1px solid #1E2027 !important;
-        }
-        /* Big bottom padding on the main container so the last line of chat
-           history never slides underneath the fixed chat input. Also leaves
-           room on non-chat tabs so plotly charts don't bleed under it. */
+        /* Room at the bottom of every tab. The chat's own styles live in
+           finance_dashboard/assistant/styles.py. */
         html body .main .block-container,
         html body section.main .block-container,
         html body [data-testid="stMain"] .block-container {
             padding-bottom:9rem !important;
-        }
-        /* The history box fills the space between the tabs (17.5rem from the
-           top) and the pinned input (7.75rem), so messages never sit behind
-           the input whatever the window height. */
-        .st-key-assistant_history,
-        div:has(> .st-key-assistant_history) {
-            height:max(14rem, calc(100vh - 26.25rem)) !important;
-            flex:0 0 auto !important;
-        }
-        /* With the sidebar open on a wide screen, start the input beside it;
-           otherwise the sidebar covers what you type. */
-        @media (min-width:768px) {
-            html body [data-testid="stApp"]:has([data-testid="stSidebar"][aria-expanded="true"])
-            [data-testid="stChatInput"] {
-                left:300px !important;
-                width:auto !important;
-            }
-        }
-        /* Streamlit's own outer box: it turns blue on focus, so hide it. */
-        html body [data-testid="stChatInput"] > div,
-        html body [data-testid="stChatInput"] > div:focus-within {
-            border-color:transparent !important;
-            background:transparent !important;
-            padding-left:0 !important;
-            padding-right:0 !important;
-        }
-        /* ONE visible border only — the outermost baseweb textarea wrapper.
-           Every nested baseweb div (base-input, input, textarea itself) has
-           its border stripped so we don't paint concentric rectangles. */
-        html body [data-testid="stChatInput"] div[data-baseweb="textarea"] {
-            background:#0E1015 !important;
-            border:1px solid #262A33 !important;
-            border-radius:14px !important;
-            box-shadow:none !important;
-            outline:none !important;
-        }
-        html body [data-testid="stChatInput"] div[data-baseweb="base-input"],
-        html body [data-testid="stChatInput"] div[data-baseweb="input"],
-        html body [data-testid="stChatInput"] textarea {
-            background:transparent !important;
-            border:none !important;
-            box-shadow:none !important;
-            outline:none !important;
-            padding:0.5rem 0.75rem !important;
-            font-size:14px !important;
-        }
-        /* Nuke every focus-ring variant Streamlit paints — grey OR blue.
-           Apply to focus, focus-visible, focus-within, hover, active on
-           every element inside the chat input. */
-        html body [data-testid="stChatInput"],
-        html body [data-testid="stChatInput"]:focus-within,
-        html body [data-testid="stChatInput"] *,
-        html body [data-testid="stChatInput"] *:hover,
-        html body [data-testid="stChatInput"] *:focus,
-        html body [data-testid="stChatInput"] *:focus-visible,
-        html body [data-testid="stChatInput"] *:focus-within,
-        html body [data-testid="stChatInput"] *:active {
-            outline:0 none transparent !important;
-            outline-offset:0 !important;
-            box-shadow:none !important;
-            -webkit-tap-highlight-color:transparent !important;
-        }
-        /* The one exception: keep the subtle border on the outer textarea
-           wrapper even on focus — it just stays grey, no color change. */
-        html body [data-testid="stChatInput"] div[data-baseweb="textarea"]:focus-within,
-        html body [data-testid="stChatInput"] div[data-baseweb="textarea"]:hover {
-            border-color:#262A33 !important;
-        }
-
-        /* === TYPING DOTS — shows while waiting for the LLM === */
-        .typing-indicator {
-            display:inline-flex; align-items:center; gap:0.35rem;
-            padding:0.4rem 0.1rem;
-        }
-        .typing-indicator span {
-            width:8px; height:8px; border-radius:50%;
-            background:#3B82F6;
-            animation:typing-bounce 1.2s infinite ease-in-out;
-        }
-        .typing-indicator span:nth-child(2) { animation-delay:0.15s; }
-        .typing-indicator span:nth-child(3) { animation-delay:0.30s; }
-        @keyframes typing-bounce {
-            0%, 60%, 100% { transform:translateY(0);    opacity:0.35; }
-            30%           { transform:translateY(-6px); opacity:1;    }
         }
         </style>
         """,
