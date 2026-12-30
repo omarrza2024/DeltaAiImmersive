@@ -203,11 +203,7 @@ class RecommenderDashboard(BaseDashboard):
             orientation="h",
             title="Risk score — bucket band + within-bucket volatility rank",
         )
-        _style_bar(fig, len(df))
-        st.plotly_chart(
-            fig, use_container_width=True, config={"displayModeBar": False},
-            key="recommender-chart-risk",
-        )
+        _render_bar(fig, len(df), key="recommender-chart-risk")
 
     def _render_per_feature_charts(self, recs, selected_cols: list[_FeatureColumn]) -> None:
         """One bar chart per SELECTED feature — e.g. MACD alone when only MACD was picked."""
@@ -233,16 +229,31 @@ class RecommenderDashboard(BaseDashboard):
                 orientation="h",
                 title=fc.chart_title,
             )
-            _style_bar(fig, len(df))
-            st.plotly_chart(
-                fig, use_container_width=True, config={"displayModeBar": False},
-                key=f"recommender-chart-{fc.column}",
-            )
+            _render_bar(fig, len(df), key=f"recommender-chart-{fc.column}")
+
+
+# Above this many bars a chart scrolls inside its own box instead of
+# stretching the page (a full S&P 500 chart is about 14,000px tall).
+_MAX_UNSCROLLED_BARS = 60
+
+
+def _render_bar(fig, n_rows: int, *, key: str) -> None:
+    _style_bar(fig, n_rows)
+    box = st.container(height=700) if n_rows > _MAX_UNSCROLLED_BARS else st.container()
+    box.plotly_chart(
+        fig, use_container_width=True, config={"displayModeBar": False}, key=key,
+    )
 
 
 def _style_bar(fig, n_rows: int) -> None:
+    height = max(320, 28 * n_rows + 120)
+    top, bottom = 90, 60
     fig.update_layout(
-        height=max(320, 28 * n_rows + 120),
+        height=height,
+        margin=dict(t=top, b=bottom),
+        # Plotly positions are fractions of the chart, so on a very tall chart
+        # fixed ones drift far from the bars. Convert from pixels instead.
+        title=dict(yref="container", y=1 - 12 / height, yanchor="top"),
         template="plotly_dark",
         paper_bgcolor="#000000",
         plot_bgcolor="#000000",
@@ -253,7 +264,8 @@ def _style_bar(fig, n_rows: int) -> None:
         # per category — overrides plotly's default grouping-by-color so the
         # longest bar is always at the top regardless of risk-label color.
         yaxis=dict(gridcolor="#1E2027", color="#6B7280", categoryorder="total ascending"),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        legend=dict(orientation="h", yanchor="bottom", y=1 + 8 / (height - top - bottom),
+                    xanchor="right", x=1),
     )
 
 

@@ -168,4 +168,4 @@ def test_recommender_uses_universe_provider_for_etf():
     provider = UniverseProvider(holdings_fetcher=lambda etf: list(UNIVERSE))
     recommender = StockRecommender(fetcher=synthetic_prices, universe_provider=provider)
     result = recommender.recommend(base_request(custom_tickers=(), etf="XLK"))
-    assert sorted(r.ticker for r in result.recommendations) == sorted(UNIVERSE)
+    assert set(UNIVERSE) <= {r.ticker for r in result.recommendations}

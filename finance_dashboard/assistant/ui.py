@@ -213,10 +213,10 @@ def render_assistant_tab() -> None:
     #    container so new messages pin at the bottom while older ones scroll
     #    off the top — Claude-style behavior. The chat_input below sits
     #    outside the scroll area, fixed to the viewport bottom by its own CSS.
-    #    Height sized to leave room for the fixed chat input at the bottom
-    #    (chat input + its padding + bottom margin ~ 9rem = ~144px).
+    #    height=620 only makes the box scrollable; app.py's CSS sets the real
+    #    height from the window so messages never sit behind the chat input.
     pending = st.session_state.get(_PENDING_PROMPT_KEY)
-    with st.container(height=620, border=False):
+    with st.container(height=620, border=False, key="assistant_history"):
         for role, content, reply in st.session_state[_HISTORY_KEY]:
             avatar = _USER_AVATAR if role == "user" else _BOT_AVATAR
             with st.chat_message(role, avatar=avatar):
@@ -247,10 +247,11 @@ def render_assistant_tab() -> None:
         <script>
           const doc = window.parent.document;
           function findScroller() {
-            const vbs = doc.querySelectorAll('[data-testid="stVerticalBlock"]');
-            for (const el of vbs) {
+            const box = doc.querySelector('.st-key-assistant_history');
+            if (!box) return null;
+            for (const el of [box, box.parentElement, ...box.querySelectorAll('*')]) {
               const cs = window.parent.getComputedStyle(el);
-              if (cs.overflowY === 'auto' && el.offsetHeight >= 400) return el;
+              if (cs.overflowY === 'auto') return el;
             }
             return null;
           }

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import re
+
 import streamlit as st
 
+from finance_dashboard.company_names import COMPANY_NAMES
 from finance_dashboard.recommender.universe import (
     ETF_DISPLAY_NAMES,
     ETF_FALLBACK_HOLDINGS,
+    OTHER_POPULAR_STOCKS,
     PREDEFINED_UNIVERSES,
 )
 
@@ -16,6 +20,7 @@ from finance_dashboard.recommender.universe import (
 POPULAR_TICKERS: list[str] = sorted(
     {t for ts in ETF_FALLBACK_HOLDINGS.values() for t in ts}
     | {t for ts in PREDEFINED_UNIVERSES.values() for t in ts}
+    | set(OTHER_POPULAR_STOCKS)
 )
 
 # Separator between the ticker and its company name in option labels.
@@ -24,28 +29,13 @@ POPULAR_TICKERS: list[str] = sorted(
 _LABEL_SEP = "  ·  "
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
 def ticker_labels() -> list[str]:
-    """`["AAPL — Apple Inc.", "ABBV — AbbVie Inc.", ...]` for every popular ticker.
-
-    Company names come from the yfinance-backed `company_name()` lookup, which
-    is itself cached — we add another layer here so building the dropdown is
-    always a cache hit on reruns. One hour TTL is fine; company names don't
-    churn.
-    """
-    from finance_dashboard.data import company_name
-    labels: list[str] = []
-    for ticker in POPULAR_TICKERS:
-        try:
-            name = company_name(ticker) or ""
-        except Exception:
-            name = ""
-        labels.append(f"{ticker}{_LABEL_SEP}{name}" if name else ticker)
-    return labels
+    """`["AAPL  ·  Apple", "ABBV  ·  AbbVie", ...]` for every ticker we support."""
+    return [label_for_ticker(t) for t in POPULAR_TICKERS]
 
 
 def ticker_from_label(label: str) -> str:
-    """Extract the ticker symbol from an `AAPL · Apple Inc.` option label.
+    """Extract the ticker symbol from an `AAPL · Apple` option label.
 
     Tolerates both the current middle-dot separator and the older em-dash
     one, so session_state values persisted before this change still parse.
@@ -66,6 +56,25 @@ def label_for_ticker(ticker: str) -> str:
     except Exception:
         name = ""
     return f"{ticker}{_LABEL_SEP}{name}" if name else ticker
+
+
+def mentioned_tickers(text: str, candidates: list[str]) -> list[str]:
+    """Candidates named in `text`, by symbol ("DB") or company ("deutsche bank").
+
+    Many symbols are also English words (ON, ALL, NOW), so a lowercase symbol
+    only counts when nothing clearer was mentioned.
+    """
+    words = set(re.findall(r"[A-Za-z]+(?:-[A-Za-z])?", text))
+    lowered = text.lower()
+
+    def named(ticker: str) -> bool:
+        name = COMPANY_NAMES.get(ticker, "").split(" (")[0].lower()
+        return len(name) > 3 and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", lowered) is not None
+
+    found = [t for t in candidates if t in words or named(t)]
+    if found:
+        return found
+    return [t for t in candidates if len(t) >= 3 and t.lower() in words]
 
 
 def label_for_etf(etf: str) -> str:
@@ -92,12 +101,11 @@ def ticker_select(
 ) -> str:
     """Single-ticker picker with the Correlation-tab search UX.
 
-    Uses `st.multiselect(max_selections=1, accept_new_options=True)` so the
+    Uses `st.multiselect(max_selections=1)` so the
     user gets the same type-ahead dropdown as the Correlation tab: typing a
     letter filters the options down to tickers that match, and the full
-    company name is visible alongside each symbol. Falling back to a plain
-    text input when a user types an unknown symbol (e.g. a small-cap not in
-    `POPULAR_TICKERS`) still works because `accept_new_options=True`.
+    company name is visible alongside each symbol. Symbols outside
+    `POPULAR_TICKERS` can't be selected.
 
     Returns the ticker symbol only — the company-name annotation is stripped.
     """

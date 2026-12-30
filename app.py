@@ -114,8 +114,8 @@ def _render_compare_inputs(default_period: str) -> tuple[list[str], str, None]:
 
 def _render_correlation_inputs(default_period: str) -> tuple[list[str], str, None]:
     st.markdown(
-        "Type to search tickers, click to add. Press Enter to add any symbol "
-        "not in the list. Correlations use **daily log returns**."
+        "Type a ticker or company name to search, click to add. "
+        "Correlations use **daily log returns**."
     )
     # Options show the company name alongside the ticker. ticker_from_label
     # strips the suffix back off when we hand tickers to the dashboard.
@@ -257,6 +257,23 @@ def _render_recommender_tab(controller: VisualizationController, default_period:
         st.error(str(exc))
 
 
+def _render_brand_bar(show_sign_in: bool) -> None:
+    brand = (
+        '<div class="term-header">'
+        '<span class="term-title">TRADE<span class="slash">MATRIX</span></span>'
+        '</div>'
+    )
+    if not show_sign_in:
+        st.markdown(brand, unsafe_allow_html=True)
+        return
+    # Also in the sidebar, but that can be collapsed; this one is always visible.
+    brand_col, sign_in_col = st.columns([5, 1], vertical_alignment="top")
+    brand_col.markdown(brand, unsafe_allow_html=True)
+    if sign_in_col.button("Sign in", key="header_signin_cta", use_container_width=True):
+        st.session_state["_force_signin"] = True
+        st.rerun()
+
+
 def main() -> None:
     st.set_page_config(
         page_title="TradeMatrix",
@@ -284,11 +301,9 @@ def main() -> None:
         }
 
         /* === TERMINAL HEADER === */
-        /* Streamlit's native header is hidden further down, so the main
-           container can own the very top of the viewport. */
         .block-container,
         [data-testid="stMainBlockContainer"] {
-            padding-top: 1rem !important;
+            padding-top: 3.5rem !important;
             padding-bottom: 3rem !important;
             max-width: 1400px !important;
         }
@@ -310,82 +325,53 @@ def main() -> None:
         }
         .term-meta span.dot { color:#22C55E; margin-right:0.3rem; }
 
-        /* === TABS: full-width, uppercase, sticky to the top ===
-           What previously fought us on Streamlit Cloud:
-             - position:sticky on .stTabs kept being overridden by inline
-               styles the renderer injects on the test-id container, and
-               Streamlit's own native header covered us when z-index tied.
-             - grid-auto-columns:1fr sometimes lost to Streamlit's inline
-               flex-basis declaration on the tab-list.
-           Fix: hide Streamlit's native toolbar entirely so the top of the
-           page is OURS, then use plain flex:1 + min-width:0 on each tab
-           button so every tab takes an equal slot without depending on a
-           parent display:grid that Streamlit may rewrite inline. */
-
-        /* Nuke Streamlit's own top header (hamburger + Deploy pill) — we
-           own the top strip so sticky tabs have nothing to compete with. */
-        [data-testid="stHeader"],
-        header[data-testid="stHeader"],
-        [data-testid="stToolbar"],
-        [data-testid="stDecoration"],
-        [data-testid="stStatusWidget"] {
-            display:none !important;
-            height:0 !important;
-            visibility:hidden !important;
-        }
-        .stApp > header { display:none !important; }
-
-        div.stTabs,
-        div[data-testid="stTabs"] { width:100% !important; }
-
-        /* Sticky tabs: pinned to the viewport top. The native header is
-           hidden above, so top:0 is enough. Both selectors so whichever
-           class Streamlit renders this release gets the rule. */
-        html body div.stTabs,
-        html body div[data-testid="stTabs"] {
-            position:sticky !important;
-            top:0 !important;
-            z-index:999 !important;
+        /* === TOP BAR ===
+           Keep Streamlit's header: it holds the button that reopens the
+           sidebar. Only its Deploy/menu clutter is hidden. */
+        [data-testid="stHeader"] {
             background:#000000 !important;
-            padding-top:0.4rem !important;
-            margin-top:0 !important;
+            height:2.75rem !important;
+            min-height:2.75rem !important;
+        }
+        [data-testid="stToolbarActions"], [data-testid="stAppDeployButton"],
+        [data-testid="stMainMenu"], [data-testid="stDecoration"] {
+            display:none !important;
         }
 
-        /* Flex layout on the tablist — more compatible than grid because
-           Streamlit's inline style on this element is already flex, so
-           our !important rules don't fight a different display mode. */
-        html body div.stTabs div[data-baseweb="tab-list"],
-        html body div[data-testid="stTabs"] div[data-baseweb="tab-list"],
-        html body div[data-testid="stTabs"] div[role="tablist"],
-        html body div.stTabs [role="tablist"] {
+        /* === TABS: full-width, uppercase, pinned under the top bar ===
+           Selectors use ARIA roles, not baseweb attributes or <button>:
+           newer Streamlit renders tabs as plain <div role="tab">. */
+        [data-testid="stTabs"] { width:100% !important; }
+
+        /* Sticky goes on the bar's wrapper. On stTabs itself it does nothing,
+           because that element also contains the whole tab content. */
+        [data-testid="stTabs"] div:has(> [role="tablist"]) {
+            position:sticky !important;
+            top:2.75rem !important;
+            z-index:50 !important;
+            background:#000000 !important;
+        }
+        [data-testid="stTabs"] [data-testid="stTabs"] div:has(> [role="tablist"]) {
+            position:static !important;
+        }
+        [data-testid="stTabs"] [role="tablist"] {
             display:flex !important;
             flex-wrap:nowrap !important;
             width:100% !important;
             gap:0 !important;
             border-bottom:1px solid #1E2027 !important;
             background:#000000 !important;
-            overflow:visible !important;
         }
-
-        /* Each tab = equal slot. flex:1 1 0 + min-width:0 forces every
-           button to share the width — matches what the old working
-           deploy had. */
-        html body div.stTabs button[data-baseweb="tab"],
-        html body div.stTabs button[role="tab"],
-        html body div[data-testid="stTabs"] button[data-baseweb="tab"],
-        html body div[data-testid="stTabs"] button[role="tab"] {
+        [data-testid="stTabs"] [role="tab"] {
             flex:1 1 0 !important;
-            width:auto !important;
             min-width:0 !important;
             max-width:none !important;
+            height:auto !important;
             display:flex !important;
             align-items:center !important;
             justify-content:center !important;
-            text-align:center !important;
-            padding:1rem 0.5rem !important;
-            margin:0 !important;
-            margin-bottom:-1px !important;
-            height:auto !important;
+            padding:1rem 0.4rem !important;
+            margin:0 0 -1px !important;
             color:#6B7280 !important;
             background:transparent !important;
             border:none !important;
@@ -395,61 +381,31 @@ def main() -> None:
             box-shadow:none !important;
             cursor:pointer !important;
         }
-        div.stTabs button[data-baseweb="tab"]:last-child,
-        div.stTabs button[role="tab"]:last-child,
-        div[data-testid="stTabs"] button[data-baseweb="tab"]:last-child,
-        div[data-testid="stTabs"] button[role="tab"]:last-child {
-            border-right:none !important;
-        }
-
-        /* Streamlit wraps each tab label in a <p> whose own typography
-           otherwise swallows the uppercase/weight rules on the parent. */
-        div.stTabs button[data-baseweb="tab"] p,
-        div.stTabs button[role="tab"] p,
-        div[data-testid="stTabs"] button[data-baseweb="tab"] p,
-        div[data-testid="stTabs"] button[role="tab"] p,
-        div.stTabs button[data-baseweb="tab"] div[data-testid="stMarkdownContainer"] p,
-        div[data-testid="stTabs"] button[role="tab"] div[data-testid="stMarkdownContainer"] p {
+        [data-testid="stTabs"] [role="tab"]:last-of-type { border-right:none !important; }
+        [data-testid="stTabs"] [role="tab"] p {
             font-family:"Inter", sans-serif !important;
-            font-size:0.82rem !important;
+            font-size:clamp(0.62rem, 0.95vw, 0.88rem) !important;
             font-weight:600 !important;
-            letter-spacing:0.06em !important;
+            letter-spacing:0.05em !important;
             text-transform:uppercase !important;
             text-align:center !important;
-            line-height:1.2 !important;
+            line-height:1.25 !important;
+            white-space:normal !important;
             margin:0 !important;
-            padding:0 !important;
             color:inherit !important;
-            white-space:nowrap !important;
-            overflow:hidden !important;
-            text-overflow:ellipsis !important;
         }
-
-        div.stTabs button[data-baseweb="tab"]:hover,
-        div.stTabs button[role="tab"]:hover,
-        div[data-testid="stTabs"] button[data-baseweb="tab"]:hover,
-        div[data-testid="stTabs"] button[role="tab"]:hover {
+        [data-testid="stTabs"] [role="tab"]:hover {
             color:#E8ECEF !important;
             background:#0E1015 !important;
         }
-
-        div.stTabs button[aria-selected="true"],
-        div[data-testid="stTabs"] button[aria-selected="true"] {
+        [data-testid="stTabs"] [role="tab"][aria-selected="true"] {
             color:#3B82F6 !important;
             background:#0E1015 !important;
             border-bottom-color:#3B82F6 !important;
         }
-        div.stTabs button[aria-selected="true"] p,
-        div[data-testid="stTabs"] button[aria-selected="true"] p {
-            color:#3B82F6 !important;
-        }
-
-        /* Kill baseweb's underline-slider so our own underline is the
-           only indicator and it never animates away mid-render. */
-        div.stTabs [data-baseweb="tab-highlight"],
-        div.stTabs [data-baseweb="tab-border"],
-        div[data-testid="stTabs"] [data-baseweb="tab-highlight"],
-        div[data-testid="stTabs"] [data-baseweb="tab-border"] {
+        [data-testid="stTabs"] [data-baseweb="tab-highlight"],
+        [data-testid="stTabs"] [data-baseweb="tab-border"],
+        [data-testid="stTabs"] .react-aria-SelectionIndicator {
             display:none !important;
         }
 
@@ -669,9 +625,8 @@ def main() -> None:
 
         /* === CHAT INPUT: pinned to the viewport bottom, full width ===
            Fixed positioning so it stays put while content scrolls above.
-           left:0, right:0 so it stretches edge-to-edge regardless of the
-           sidebar state — Streamlit's sidebar renders on its own layer so
-           this still visually sits in the content area. z-index 60 keeps
+           left:0, right:0 so it stretches edge-to-edge (beside the sidebar
+           when that is open, see below). z-index 60 keeps
            it above everything, including the st.container scroll box. */
         html body [data-testid="stChatInput"] {
             position:fixed !important;
@@ -691,6 +646,31 @@ def main() -> None:
         html body section.main .block-container,
         html body [data-testid="stMain"] .block-container {
             padding-bottom:9rem !important;
+        }
+        /* The history box fills the space between the tabs (17.5rem from the
+           top) and the pinned input (7.75rem), so messages never sit behind
+           the input whatever the window height. */
+        .st-key-assistant_history,
+        div:has(> .st-key-assistant_history) {
+            height:max(14rem, calc(100vh - 26.25rem)) !important;
+            flex:0 0 auto !important;
+        }
+        /* With the sidebar open on a wide screen, start the input beside it;
+           otherwise the sidebar covers what you type. */
+        @media (min-width:768px) {
+            html body [data-testid="stApp"]:has([data-testid="stSidebar"][aria-expanded="true"])
+            [data-testid="stChatInput"] {
+                left:300px !important;
+                width:auto !important;
+            }
+        }
+        /* Streamlit's own outer box: it turns blue on focus, so hide it. */
+        html body [data-testid="stChatInput"] > div,
+        html body [data-testid="stChatInput"] > div:focus-within {
+            border-color:transparent !important;
+            background:transparent !important;
+            padding-left:0 !important;
+            padding-right:0 !important;
         }
         /* ONE visible border only — the outermost baseweb textarea wrapper.
            Every nested baseweb div (base-input, input, textarea itself) has
@@ -755,15 +735,11 @@ def main() -> None:
         """,
         unsafe_allow_html=True,
     )
-    st.markdown(
-        '<div class="term-header">'
-        '<span class="term-title">TRADE<span class="slash">MATRIX</span></span>'
-        '</div>',
-        unsafe_allow_html=True,
-    )
-
-    # Auth gate: nothing renders below unless the user is signed in.
-    if require_login() is None:
+    header = st.container()
+    username = require_login()
+    with header:
+        _render_brand_bar(show_sign_in=username is not None and is_guest())
+    if username is None:
         return
 
     # Sidebar: profile / chats / logout / comparison-color pickers (from Mongo).

@@ -45,7 +45,7 @@ from finance_dashboard.recommender.models import (
 from finance_dashboard.recommender.recommender import StockRecommender
 from finance_dashboard.recommender.universe import PREDEFINED_UNIVERSES
 from finance_dashboard.sentiment import SentimentResult, fetch_sentiment
-from finance_dashboard.widgets import POPULAR_TICKERS
+from finance_dashboard.widgets import POPULAR_TICKERS, mentioned_tickers
 
 DISCLAIMER = "Historical data does not guarantee future returns."
 
@@ -102,8 +102,12 @@ UNIVERSES & SOURCES:
   XLB), one or more predefined universes (Tech, Medical, Finance, Energy,
   Consumer, Industrials, Communications, Utilities, Real Estate, Materials),
   and / or their own custom tickers.
-- Live ETF holdings come from yfinance; the app has fallback top-holdings
-  lists if yfinance returns nothing.
+- Picking an index ETF analyzes its full membership (SPY = all S&P 500
+  stocks, QQQ = the Nasdaq 100). When Fundamentals or Sentiment is selected,
+  only the ETF's top 10 holdings are used, because those need one request per
+  stock.
+- Popular international companies (Deutsche Bank, Toyota, Nestlé, ...) are
+  available as individual tickers through their US-traded shares.
 
 OTHER TABS:
 - Compare: side-by-side annualized + rolling volatility for two tickers.
@@ -330,8 +334,7 @@ def _tickers_for_sec_context(user_message: str, recs: list[Recommendation]) -> l
     if not recs:
         return []
     rec_tickers = [r.stock.ticker for r in recs]
-    upper = user_message.upper()
-    mentioned = [t for t in rec_tickers if t in upper]
+    mentioned = mentioned_tickers(user_message, rec_tickers)
     if mentioned:
         return mentioned[:3]  # cap to avoid context bloat
     lower = user_message.lower()
@@ -358,8 +361,7 @@ def _tickers_for_sentiment_context(
     if not recs:
         return []
     rec_tickers = [r.stock.ticker for r in recs]
-    upper = user_message.upper()
-    mentioned = [t for t in rec_tickers if t in upper]
+    mentioned = mentioned_tickers(user_message, rec_tickers)
     if mentioned:
         return mentioned[:5]
     if _user_asked_about_sentiment(user_message):
@@ -520,8 +522,7 @@ class InvestmentAssistant:
         )
         gathering_sentiment: dict[str, SentimentResult] = {}
         if _user_asked_about_sentiment(last_user_msg):
-            upper = last_user_msg.upper()
-            mentioned = [t for t in POPULAR_TICKERS if t in upper][:5]
+            mentioned = mentioned_tickers(last_user_msg, POPULAR_TICKERS)[:5]
             for ticker in mentioned:
                 try:
                     gathering_sentiment[ticker] = fetch_sentiment(ticker)

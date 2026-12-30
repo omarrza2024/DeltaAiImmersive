@@ -5,146 +5,178 @@ from __future__ import annotations
 from typing import Callable
 
 from finance_dashboard.models import UserInputError, dedupe_tickers, normalize_ticker
-from finance_dashboard.recommender.models import RecommendationRequest
+from finance_dashboard.recommender.models import FeatureName, RecommendationRequest
 
-# Static fallbacks: live holdings via yfinance are preferred, but frequently
-# return partial or empty data, so every supported ETF needs an offline list.
-# Keys cover the major market-cap indices (SPY/QQQ/DIA/IWM/VTI/VOO) and the
-# full set of Select Sector SPDR ETFs so a user can pick any slice they want.
-# --- Full S&P 500 constituent list (circa 2024-2026 snapshot) ---
-# This is the FULL set, not a top-N slice — so when yfinance's live holdings
-# call lags or returns a partial result, the Recommender still has the whole
-# S&P 500 to cluster across. SPY, VOO (both S&P 500 trackers), and VTI
-# (total market, dominated by the same large-caps) all point at this list.
-_SP500: list[str] = [
-    "A", "AAPL", "ABBV", "ABNB", "ABT", "ACGL", "ACN", "ADBE", "ADI", "ADM",
-    "ADP", "ADSK", "AEE", "AEP", "AES", "AFL", "AIG", "AIZ", "AJG", "AKAM",
-    "ALB", "ALGN", "ALL", "ALLE", "AMAT", "AMCR", "AMD", "AME", "AMGN", "AMP",
-    "AMT", "AMZN", "ANET", "ANSS", "AON", "AOS", "APA", "APD", "APH", "APO",
-    "APTV", "ARE", "ATO", "AVB", "AVGO", "AVY", "AWK", "AXON", "AXP", "AZO",
-    "BA", "BAC", "BALL", "BAX", "BBY", "BDX", "BEN", "BF-B", "BG", "BIIB",
-    "BK", "BKNG", "BKR", "BLDR", "BLK", "BMY", "BR", "BRK-B", "BRO", "BSX",
-    "BWA", "BX", "BXP", "C", "CAG", "CAH", "CARR", "CAT", "CB", "CBOE",
-    "CBRE", "CCI", "CCL", "CDNS", "CDW", "CE", "CEG", "CF", "CFG", "CHD",
-    "CHRW", "CHTR", "CI", "CINF", "CL", "CLX", "CMCSA", "CME", "CMG", "CMI",
-    "CMS", "CNC", "CNP", "COF", "COO", "COP", "COR", "COST", "CPAY", "CPB",
-    "CPRT", "CPT", "CRL", "CRM", "CRWD", "CSCO", "CSGP", "CSX", "CTAS", "CTLT",
-    "CTRA", "CTSH", "CTVA", "CVS", "CVX", "CZR", "D", "DAL", "DAY", "DD",
-    "DE", "DECK", "DELL", "DFS", "DG", "DGX", "DHI", "DHR", "DIS", "DLR",
-    "DLTR", "DOC", "DOV", "DOW", "DPZ", "DRI", "DTE", "DUK", "DVA", "DVN",
-    "DXCM", "EA", "EBAY", "ECL", "ED", "EFX", "EG", "EIX", "EL", "ELV",
-    "EMN", "EMR", "ENPH", "EOG", "EPAM", "EQIX", "EQR", "EQT", "ERIE", "ES",
-    "ESS", "ETN", "ETR", "ETSY", "EVRG", "EW", "EXC", "EXPD", "EXPE", "EXR",
-    "F", "FANG", "FAST", "FCX", "FDS", "FDX", "FE", "FFIV", "FI", "FICO",
-    "FIS", "FITB", "FMC", "FOX", "FOXA", "FRT", "FSLR", "FTNT", "FTV", "GD",
-    "GDDY", "GE", "GEHC", "GEN", "GEV", "GILD", "GIS", "GL", "GLW", "GM",
-    "GNRC", "GOOG", "GOOGL", "GPC", "GPN", "GRMN", "GS", "GWW", "HAL", "HAS",
-    "HBAN", "HCA", "HD", "HES", "HIG", "HII", "HLT", "HOLX", "HON", "HPE",
-    "HPQ", "HRL", "HSIC", "HST", "HSY", "HUBB", "HUM", "HWM", "IBM", "ICE",
-    "IDXX", "IEX", "IFF", "INCY", "INTC", "INTU", "INVH", "IP", "IPG", "IQV",
-    "IR", "IRM", "ISRG", "IT", "ITW", "IVZ", "J", "JBHT", "JBL", "JCI",
-    "JKHY", "JNJ", "JNPR", "JPM", "K", "KDP", "KEY", "KEYS", "KHC", "KIM",
-    "KKR", "KLAC", "KMB", "KMI", "KMX", "KO", "KR", "KVUE", "L", "LDOS",
-    "LEN", "LH", "LHX", "LIN", "LKQ", "LLY", "LMT", "LNT", "LOW", "LRCX",
-    "LULU", "LUV", "LVS", "LW", "LYB", "LYV", "MA", "MAA", "MAR", "MAS",
-    "MCD", "MCHP", "MCK", "MCO", "MDLZ", "MDT", "MET", "META", "MGM", "MHK",
-    "MKC", "MKTX", "MLM", "MMC", "MMM", "MNST", "MO", "MOH", "MOS", "MPC",
-    "MPWR", "MRK", "MRNA", "MRO", "MS", "MSCI", "MSFT", "MSI", "MTB", "MTCH",
-    "MTD", "MU", "NCLH", "NDAQ", "NDSN", "NEE", "NEM", "NFLX", "NI", "NKE",
-    "NOC", "NOW", "NRG", "NSC", "NTAP", "NTRS", "NUE", "NVDA", "NVR", "NWS",
-    "NWSA", "NXPI", "O", "ODFL", "OKE", "OMC", "ON", "ORCL", "ORLY", "OTIS",
-    "OXY", "PANW", "PARA", "PAYC", "PAYX", "PCAR", "PCG", "PEG", "PEP", "PFE",
-    "PFG", "PG", "PGR", "PH", "PHM", "PKG", "PLD", "PLTR", "PM", "PNC",
-    "PNR", "PNW", "PODD", "POOL", "PPG", "PPL", "PRU", "PSA", "PSX", "PTC",
-    "PWR", "PYPL", "QCOM", "QRVO", "RCL", "REG", "REGN", "RF", "RJF", "RL",
-    "RMD", "ROK", "ROL", "ROP", "ROST", "RSG", "RTX", "RVTY", "SBAC", "SBUX",
-    "SCHW", "SHW", "SJM", "SLB", "SMCI", "SNA", "SNPS", "SO", "SOLV", "SPG",
-    "SPGI", "SRE", "STE", "STLD", "STT", "STX", "STZ", "SW", "SWK", "SWKS",
-    "SYF", "SYK", "SYY", "T", "TAP", "TDG", "TDY", "TECH", "TEL", "TER",
-    "TFC", "TFX", "TGT", "TJX", "TKO", "TMO", "TMUS", "TPL", "TPR", "TRGP",
-    "TRMB", "TROW", "TRV", "TSCO", "TSLA", "TSN", "TT", "TTWO", "TXN", "TXT",
-    "TYL", "UAL", "UBER", "UDR", "UHS", "ULTA", "UNH", "UNP", "UPS", "URI",
-    "USB", "V", "VICI", "VLO", "VLTO", "VMC", "VRSK", "VRSN", "VRTX", "VST",
-    "VTR", "VTRS", "VZ", "WAB", "WAT", "WBA", "WBD", "WDC", "WEC", "WELL",
-    "WFC", "WM", "WMB", "WMT", "WRB", "WST", "WTW", "WY", "WYNN", "XEL",
-    "XOM", "XYL", "YUM", "ZBH", "ZBRA", "ZTS",
+# These need one web request per stock (SEC filings / a rate-limited news API),
+# so running them across a 500-stock index would never finish.
+_PER_STOCK_FEATURES = {FeatureName.FUNDAMENTALS, FeatureName.SENTIMENT}
+_TOP_HOLDINGS = 10
+
+# Index memberships, refreshed December 2026. Every symbol was checked against
+# Yahoo Finance for live prices, so nothing delisted reaches a dropdown.
+# yfinance only exposes an ETF's top 10 holdings, hence the full lists here.
+_SP500_BY_SECTOR: dict[str, list[str]] = {
+    # Information Technology
+    "XLK": [
+        "ACN", "ADBE", "AMD", "AKAM", "APH", "ADI", "AAPL", "AMAT", "ANET", "ADSK",
+        "AVGO", "CDNS", "CDW", "CIEN", "CSCO", "CTSH", "COHR", "GLW", "CRWD", "DDOG",
+        "DELL", "P", "FFIV", "FICO", "FSLR", "FLEX", "FTNT", "IT", "GEN", "GDDY", "HPE",
+        "HPQ", "IBM", "INTC", "INTU", "JBL", "KEYS", "KLAC", "LRCX", "LITE", "MRVL",
+        "MCHP", "MU", "MSFT", "MPWR", "MSI", "NTAP", "NVDA", "NXPI", "OKTA", "ON",
+        "ORCL", "PLTR", "PANW", "PTC", "Q", "QCOM", "ROP", "CRM", "SNDK", "STX", "NOW",
+        "SWKS", "SMCI", "SNPS", "TEL", "TDY", "TER", "TXN", "TRMB", "TWLO", "TYL",
+        "VRSN", "WDC", "WDAY", "ZBRA",
+    ],
+    # Health Care
+    "XLV": [
+        "ABT", "ABBV", "A", "ALGN", "AMGN", "BAX", "BDX", "BIIB", "BSX", "BMY", "CAH",
+        "COR", "CNC", "CRL", "CI", "COO", "CVS", "DHR", "DVA", "DXCM", "EW", "ELV",
+        "GEHC", "GILD", "HCA", "HSIC", "HUM", "IDXX", "ILMN", "INCY", "PODD", "ISRG",
+        "IQV", "JNJ", "LH", "LLY", "MCK", "MDT", "MRK", "MTD", "MRNA", "PFE", "DGX",
+        "REGN", "RMD", "RVTY", "ROIV", "SOLV", "STE", "SYK", "TMO", "UNH", "UHS",
+        "VEEV", "VRTX", "VTRS", "WAT", "WST", "ZBH", "ZTS",
+    ],
+    # Financials
+    "XLF": [
+        "AFL", "ALL", "AXP", "AIG", "AMP", "AON", "APO", "ACGL", "ARES", "AJG", "AIZ",
+        "BAC", "BRK-B", "BLK", "BX", "XYZ", "BNY", "BRO", "COF", "CBOE", "SCHW", "CB",
+        "CINF", "C", "CFG", "CME", "COIN", "CPAY", "ERIE", "EG", "FDS", "FIS", "FITB",
+        "FISV", "BEN", "GPN", "GL", "GS", "HIG", "HBAN", "IBKR", "ICE", "IVZ", "JKHY",
+        "JPM", "KEY", "KKR", "L", "MTB", "MRSH", "MA", "MET", "MCO", "MS", "MSCI",
+        "NDAQ", "NTRS", "PYPL", "PNC", "PFG", "PGR", "PRU", "RJF", "RF", "HOOD", "RKT",
+        "SPGI", "STT", "SYF", "TROW", "TRV", "TFC", "USB", "V", "WRB", "WFC", "WTW",
+    ],
+    # Energy
+    "XLE": [
+        "APA", "BKR", "LNG", "CVX", "COP", "DVN", "FANG", "EOG", "EQT", "EXE", "XOM",
+        "HAL", "KMI", "MPC", "OXY", "OKE", "PSX", "SLB", "TRGP", "TPL", "VLO", "WMB",
+    ],
+    # Consumer Discretionary
+    "XLY": [
+        "ABNB", "AMZN", "APTV", "AZO", "BBY", "BKNG", "CCL", "CVNA", "CMG", "DRI",
+        "DECK", "DPZ", "DASH", "DHI", "EBAY", "EXPE", "F", "GRMN", "GM", "GPC", "HAS",
+        "HLT", "HD", "LVS", "LEN", "LOW", "LULU", "MAR", "MCD", "MGM", "NKE", "NCLH",
+        "NVR", "ORLY", "PHM", "RL", "ROST", "RCL", "SN", "SBUX", "TPR", "TSLA", "TJX",
+        "TSCO", "ULTA", "WSM", "WYNN", "YUM",
+    ],
+    # Consumer Staples
+    "XLP": [
+        "MO", "ADM", "BF-B", "BG", "CASY", "CHD", "CLX", "KO", "CL", "STZ", "COST",
+        "DG", "DLTR", "EL", "GIS", "HSY", "HRL", "KDP", "KMB", "KHC", "KR", "MKC",
+        "MDLZ", "MNST", "PEP", "PM", "PG", "SJM", "SYY", "TGT", "TSN", "VYLR", "WMT",
+    ],
+    # Industrials
+    "XLI": [
+        "MMM", "AOS", "ALLE", "AME", "ADP", "AXON", "BE", "BA", "BR", "CHRW", "CARR",
+        "CAT", "CTAS", "FIX", "CPRT", "CSX", "CMI", "DE", "DAL", "DOV", "DD", "ETN",
+        "EME", "EMR", "EFX", "EXPD", "FAST", "FDX", "FDXF", "FERG", "FTV", "GE", "GEV",
+        "GNRC", "GD", "HONA", "HON", "HWM", "HUBB", "HII", "IEX", "ITW", "IR", "JBHT",
+        "J", "JCI", "LHX", "LDOS", "LII", "LMT", "MAS", "NDSN", "NSC", "NOC", "ODFL",
+        "OTIS", "PCAR", "PH", "PAYX", "PNR", "PWR", "RSG", "ROK", "ROL", "RTX", "SNA",
+        "LUV", "SWK", "TXT", "TT", "TDG", "UBER", "UNP", "UAL", "UPS", "URI", "VLTO",
+        "VRSK", "VRT", "GWW", "WAB", "WM", "XYL",
+    ],
+    # Utilities
+    "XLU": [
+        "LNT", "AEE", "AEP", "AWK", "ATO", "CNP", "CMS", "ED", "CEG", "D", "DTE", "DUK",
+        "EIX", "ETR", "EVRG", "ES", "EXC", "FE", "NEE", "NI", "NRG", "PCG", "PNW",
+        "PPL", "PEG", "SRE", "SO", "VST", "WEC", "XEL",
+    ],
+    # Communication Services
+    "XLC": [
+        "GOOGL", "GOOG", "APP", "T", "CHTR", "CMCSA", "ECHO", "FOXA", "FOX", "LYV",
+        "META", "NFLX", "NWSA", "NWS", "OMC", "RDDT", "SKYD", "TMUS", "TTWO", "TKO",
+        "VZ", "DIS",
+    ],
+    # Real Estate
+    "XLRE": [
+        "AMT", "BXP", "CPT", "CBRE", "CSGP", "CCI", "DLR", "EQIX", "ESS", "EXR", "FRT",
+        "DOC", "HST", "INVH", "IRM", "KIM", "MAA", "PLD", "PSA", "O", "REG", "SBAC",
+        "SPG", "UDR", "VTR", "VICI", "VMRK", "WELL", "WY",
+    ],
+    # Materials
+    "XLB": [
+        "APD", "ALB", "AMCR", "AVY", "BALL", "CF", "CRH", "DOW", "ECL", "FCX", "IFF",
+        "IP", "LIN", "LYB", "MLM", "NEM", "NUE", "PKG", "PPG", "SHW", "SW", "STLD",
+        "VMC",
+    ],
+}
+
+_SP500: list[str] = sorted(t for ts in _SP500_BY_SECTOR.values() for t in ts)
+
+_NASDAQ100: list[str] = [
+    "ADBE", "AMD", "ABNB", "GOOGL", "GOOG", "AMZN", "AEP", "AMGN", "ADI", "ANT", "AAPL",
+    "AMAT", "APP", "ARM", "ASML", "ALAB", "ADSK", "ADP", "AXON", "BKR", "BKNG", "AVGO",
+    "CDNS", "CTAS", "CSCO", "CCEP", "CMCSA", "CEG", "CPRT", "COST", "CRWD", "CSX",
+    "DDOG", "FANG", "DASH", "EXC", "FAST", "FER", "FTNT", "GEHC", "GM", "GILD", "HLT",
+    "HONA", "HON", "IDXX", "INTC", "INTU", "ISRG", "KDP", "KMB", "KLAC", "LRCX", "LIN",
+    "LITE", "MAR", "MRVL", "MDLN", "MELI", "META", "MU", "MSFT", "MSTR", "MRNA", "MDLZ",
+    "MPWR", "MNST", "NBIS", "NFLX", "NVDA", "NXPI", "ORLY", "PCAR", "PLTR", "PANW",
+    "PAYX", "PYPL", "PDD", "PEP", "QCOM", "REGN", "RKLB", "ROP", "ROST", "SNDK", "STX",
+    "SHOP", "SPCX", "SBUX", "SNPS", "TMUS", "TTWO", "TER", "TSLA", "TXN", "TRI", "VRTX",
+    "WMT", "WDC", "WDAY", "XEL",
 ]
 
-# Full Nasdaq 100 constituent list (circa 2024-2026 snapshot).
-_NASDAQ100: list[str] = [
-    "AAPL", "ABNB", "ADBE", "ADI", "ADP", "ADSK", "AEP", "AMAT", "AMD", "AMGN",
-    "AMZN", "ANSS", "ARM", "ASML", "AVGO", "AZN", "BIIB", "BKNG", "BKR", "CCEP",
-    "CDNS", "CDW", "CEG", "CHTR", "CMCSA", "COST", "CPRT", "CRWD", "CSCO", "CSGP",
-    "CSX", "CTAS", "CTSH", "DASH", "DDOG", "DLTR", "DXCM", "EA", "EXC", "FANG",
-    "FAST", "FTNT", "GEHC", "GFS", "GILD", "GOOG", "GOOGL", "HON", "IDXX", "INTC",
-    "INTU", "ISRG", "KDP", "KHC", "KLAC", "LIN", "LRCX", "LULU", "MAR", "MCHP",
-    "MDB", "MDLZ", "MELI", "META", "MNST", "MRNA", "MRVL", "MSFT", "MU", "NFLX",
-    "NVDA", "NXPI", "ODFL", "ON", "ORLY", "PANW", "PAYX", "PCAR", "PDD", "PEP",
-    "PLTR", "PYPL", "QCOM", "REGN", "ROP", "ROST", "SBUX", "SNPS", "TEAM", "TMUS",
-    "TSLA", "TTD", "TTWO", "TXN", "VRSK", "VRTX", "WBD", "WDAY", "XEL", "ZS",
+# Well-known stocks outside the indices above: international companies (US-traded
+# ADRs, so prices are in dollars) and popular US names.
+OTHER_POPULAR_STOCKS: list[str] = [
+    "AA", "AAGIY", "AAL", "ABBNY", "ABEV", "ACHR", "ACI", "ADDYY", "ADYEY", "AEM",
+    "AEO", "AFRM", "AIQUY", "ALIZY", "ALK", "ALLY", "AMC", "AMX", "AR", "ARE", "ASTS",
+    "ASX", "ATEYY", "ATLKY", "AU", "AXAHY", "AXTA", "AZN", "B", "BABA", "BACHY",
+    "BAESY", "BAM", "BAP", "BASFY", "BAYRY", "BBD", "BBVA", "BBWI", "BCS", "BDRFY",
+    "BEKE", "BHP", "BIDU", "BILI", "BILL", "BIRK", "BJ", "BLDR", "BMO", "BMWKY", "BN",
+    "BNPQY", "BNS", "BNTX", "BP", "BRDCY", "BROS", "BTI", "BUD", "BURL", "BWA", "BYDDY",
+    "BYND", "CAG", "CAJPY", "CAVA", "CCJ", "CE", "CELH", "CFRUY", "CGC", "CHKP", "CHRD",
+    "CHT", "CHWY", "CICHY", "CLF", "CM", "CMWAY", "CNI", "CNQ", "COLM", "COTY", "CP",
+    "CPB", "CPNG", "CPRI", "CQP", "CRARY", "CROX", "CRWV", "CRZBY", "CSLLY", "CX",
+    "CZR", "DANOY", "DB", "DBOEY", "DBSDY", "DBX", "DEO", "DHLGY", "DKNG", "DKS",
+    "DNBBY", "DNZOY", "DOCU", "DRPRY", "DT", "DTEGY", "DUOL", "E", "EADSY", "EC", "ELF",
+    "EMN", "ENB", "ENLAY", "ENPH", "EONGY", "EPAM", "EPD", "EQNR", "ERIC", "ESTC", "ET",
+    "ETSY", "FCEL", "FIVE", "FIVN", "FJTSY", "FMC", "FMX", "FNMA", "FNV", "FRCOY",
+    "FUTU", "GAP", "GFI", "GFS", "GGB", "GLNCY", "GLOB", "GME", "GPRO", "GRAB", "GSK",
+    "GTLB", "GWRE", "H", "HDB", "HEINY", "HENKY", "HESAY", "HIMS", "HKXCY", "HMC",
+    "HMY", "HSBC", "HTHIY", "HTHT", "HUBS", "IBDRY", "IBN", "ICLR", "IDCBY", "IDEXY",
+    "IFNNY", "IMBBY", "INFY", "ING", "IONQ", "IOT", "ISNPY", "ITUB", "JBLU", "JD",
+    "JOBY", "KB", "KEP", "KGC", "KMX", "KSS", "KT", "LCID", "LEVI", "LI", "LKQ", "LMND",
+    "LNVGY", "LOGI", "LPL", "LRLCY", "LUMN", "LVMUY", "LW", "LYFT", "LYG", "M", "MANH",
+    "MBGYY", "MBLY", "MDB", "MFC", "MFG", "MHK", "MITSY", "MNDY", "MOH", "MOS", "MPLX",
+    "MPNGY", "MTCH", "MTN", "MUFG", "NET", "NGG", "NICE", "NIO", "NMR", "NOK", "NSANY",
+    "NSRGY", "NTDOY", "NTES", "NTNX", "NTR", "NTTYY", "NU", "NVAX", "NVO", "NVS", "NVT",
+    "NWG", "NYT", "OKLO", "ONON", "OPEN", "OSCR", "OVCHY", "PAAS", "PATH", "PAYC",
+    "PBR", "PFGC", "PHG", "PINS", "PKX", "PLUG", "PNGAY", "POOL", "PROSY", "PSO",
+    "PTON", "PUMSY", "QSR", "RACE", "RBLX", "RELX", "RH", "RHHBY", "RIO", "RIVN", "RNG",
+    "RNLSY", "RRC", "RWEOY", "RY", "RYAAY", "RYCEY", "S", "SAFRY", "SAN", "SAP",
+    "SBGSY", "SBSW", "SCCO", "SCGLY", "SE", "SFM", "SFTBY", "SG", "SHAK", "SHEL", "SHG",
+    "SID", "SIEGY", "SIG", "SIRI", "SITM", "SKM", "SLF", "SMFG", "SMR", "SNAP", "SNOW",
+    "SNY", "SOFI", "SONO", "SONY", "SPOT", "SSREY", "STLA", "STM", "SU", "SVNLY",
+    "SWDBY", "TAP", "TCEHY", "TCOM", "TD", "TEAM", "TELNY", "TEVA", "TFX", "TKC", "TLK",
+    "TLRY", "TM", "TOST", "TRP", "TSM", "TTD", "TTE", "TV", "TXRH", "U", "UAA", "UBS",
+    "UL", "UMC", "UNCRY", "UOVEY", "UPST", "URBN", "VALE", "VFC", "VNOM", "VOD",
+    "VWAGY", "VWDRY", "W", "WCN", "WEN", "WH", "WING", "WIT", "WIX", "WPM", "WPP",
+    "XIACY", "XPEV", "YELP", "YPF", "YUMC", "ZM", "ZS", "ZTO", "ZURVY",
 ]
 
 ETF_FALLBACK_HOLDINGS: dict[str, list[str]] = {
-    # --- Broad-market / major indices ---
-    # Point SPY / VOO / VTI at the full S&P 500 list. Live yfinance holdings
-    # will override when available; this is the floor so a user who picks
-    # "S&P 500" never gets a universe of 10 stocks.
-    "SPY":  _SP500,
-    "VOO":  _SP500,
-    "VTI":  _SP500,
-    "QQQ":  _NASDAQ100,
-    "DIA":  ["AAPL", "AMGN", "AMZN", "AXP", "BA", "CAT", "CRM", "CSCO", "CVX", "DIS",
-             "GS", "HD", "HON", "IBM", "JNJ", "JPM", "KO", "MCD", "MMM", "MRK",
-             "MSFT", "NKE", "NVDA", "PG", "SHW", "TRV", "UNH", "V", "VZ", "WMT"],
-    # Russell 2000 is 2000 small-caps — ~40 representative picks here. Live
-    # yfinance fetch returns the real top holdings; this is just a fallback.
-    "IWM":  ["SMCI", "STRL", "ANF", "FTAI", "APPF", "ONTO", "MLI", "FLR", "FIX", "RMBS",
-             "COMM", "BMI", "MARA", "RIOT", "APP", "SPSC", "CRS", "AIT", "CRVL", "ENSG",
-             "ACIW", "AX", "BOX", "CARS", "CECO", "CENTA", "CHX", "CORT", "CRCT", "CTS",
-             "DNOW", "ESE", "FBP", "FSS", "GPI", "HNI", "KRYS", "LANC", "MATX", "MLKN"],
-    # --- SPDR Select Sector ETFs — full memberships (circa 2024-2026). ---
-    "XLK":  ["AAPL", "MSFT", "NVDA", "AVGO", "ORCL", "CRM", "CSCO", "AMD", "ADBE", "ACN",
-             "IBM", "INTU", "NOW", "TXN", "QCOM", "ADI", "AMAT", "LRCX", "KLAC", "MU",
-             "PANW", "SNPS", "CDNS", "CRWD", "FTNT", "ANET", "APH", "PLTR", "ROP", "FICO",
-             "MSI", "GLW", "HPQ", "HPE", "WDC", "STX", "KEYS", "ANSS", "SMCI", "ON"],
-    "XLV":  ["LLY", "UNH", "JNJ", "ABBV", "MRK", "TMO", "ABT", "AMGN", "ISRG", "DHR",
-             "PFE", "VRTX", "SYK", "BSX", "GILD", "ELV", "REGN", "MDT", "CI", "CVS",
-             "HCA", "MCK", "BMY", "DXCM", "EW", "COR", "A", "IDXX", "GEHC", "IQV",
-             "ZTS", "BIIB", "HUM", "BAX", "LH", "RMD", "STE", "WST", "WAT", "MRNA"],
-    "XLF":  ["BRK-B", "JPM", "V", "MA", "BAC", "WFC", "GS", "MS", "SPGI", "AXP",
-             "BLK", "C", "SCHW", "CB", "PGR", "KKR", "MMC", "ICE", "CME", "AON",
-             "USB", "PNC", "AIG", "COF", "TFC", "BX", "APO", "ALL", "AJG", "MET",
-             "PRU", "TRV", "AFL", "BK", "MTB", "FITB", "NTRS", "RJF", "HIG", "DFS"],
-    "XLE":  ["XOM", "CVX", "COP", "EOG", "SLB", "MPC", "PSX", "OXY", "WMB", "VLO",
-             "HES", "KMI", "FANG", "DVN", "APA", "HAL", "BKR", "OKE", "TRGP", "CTRA"],
-    "XLY":  ["AMZN", "TSLA", "HD", "MCD", "BKNG", "NKE", "LOW", "SBUX", "TJX", "ABNB",
-             "ORLY", "HLT", "MAR", "GM", "F", "AZO", "ROST", "YUM", "DRI", "LULU",
-             "LVS", "ULTA", "DECK", "DPZ", "RCL", "CCL", "EBAY", "KMX", "PHM", "DHI"],
-    "XLP":  ["WMT", "PG", "COST", "KO", "PEP", "PM", "MDLZ", "MO", "CL", "TGT",
-             "KDP", "KVUE", "KMB", "GIS", "STZ", "SYY", "HSY", "KR", "KHC", "CHD"],
-    "XLI":  ["GE", "CAT", "RTX", "HON", "UNP", "BA", "DE", "UPS", "LMT", "ETN",
-             "ADP", "TT", "WM", "GEV", "NOC", "ITW", "EMR", "GD", "FDX", "CSX",
-             "NSC", "PH", "JCI", "CARR", "URI", "PCAR", "CMI", "ROK", "FAST", "OTIS"],
-    "XLU":  ["NEE", "SO", "DUK", "SRE", "AEP", "D", "EXC", "XEL", "ED", "PCG",
-             "PEG", "WEC", "ETR", "AWK", "DTE", "EIX", "AEE", "PPL", "ES", "CMS",
-             "FE", "ATO", "CNP", "VST", "NI", "LNT", "EVRG", "PNW", "NRG", "AES"],
-    "XLC":  ["META", "GOOGL", "GOOG", "NFLX", "DIS", "VZ", "T", "CMCSA", "EA", "TTWO",
-             "TMUS", "CHTR", "OMC", "WBD", "MTCH", "LYV", "PARA", "NWSA", "FOXA", "IPG"],
-    "XLRE": ["PLD", "AMT", "EQIX", "WELL", "SPG", "DLR", "O", "PSA", "CCI", "EXR",
-             "AVB", "VICI", "SBAC", "CBRE", "WY", "EQR", "ESS", "ARE", "MAA", "INVH",
-             "VTR", "UDR", "DOC", "IRM", "KIM", "CPT", "REG", "FRT", "HST", "BXP"],
-    "XLB":  ["LIN", "SHW", "ECL", "APD", "FCX", "NEM", "CTVA", "DD", "NUE", "DOW",
-             "VMC", "MLM", "PPG", "CF", "IFF", "STLD", "ALB", "EMN", "MOS", "BALL",
-             "AMCR", "PKG", "LYB", "AVY", "FMC", "IP", "SW", "AXTA", "WRK", "TAP"],
-    # --- Vanguard industry ETFs — same universes as the matching SPDRs. ---
-    "VGT":  ["AAPL", "MSFT", "NVDA", "AVGO", "ORCL", "CRM", "CSCO", "AMD", "ADBE", "ACN",
-             "IBM", "INTU", "NOW", "TXN", "QCOM", "ADI", "AMAT", "LRCX", "KLAC", "MU",
-             "PANW", "SNPS", "CDNS", "CRWD", "FTNT", "ANET", "APH", "PLTR", "ROP", "FICO"],
-    "VHT":  ["LLY", "UNH", "JNJ", "ABBV", "MRK", "TMO", "ABT", "AMGN", "ISRG", "DHR",
-             "PFE", "VRTX", "SYK", "BSX", "GILD", "ELV", "REGN", "MDT", "CI", "CVS",
-             "HCA", "MCK", "BMY", "DXCM", "EW", "COR", "A", "IDXX", "GEHC", "IQV"],
-    "VFH":  ["BRK-B", "JPM", "V", "MA", "BAC", "WFC", "GS", "MS", "SPGI", "AXP",
-             "BLK", "C", "SCHW", "CB", "PGR", "KKR", "MMC", "ICE", "CME", "AON"],
+    "SPY": _SP500,
+    "VOO": _SP500,
+    "VTI": _SP500,
+    "QQQ": _NASDAQ100,
+    "DIA": [
+        "AAPL", "AMGN", "AMZN", "AXP", "BA", "CAT", "CRM", "CSCO", "CVX", "DIS", "GS",
+        "HD", "HON", "IBM", "JNJ", "JPM", "KO", "MCD", "MMM", "MRK", "MSFT", "NKE",
+        "NVDA", "PG", "SHW", "TRV", "UNH", "V", "VZ", "WMT",
+    ],
+    # The Russell 2000 has ~2000 small-caps; this is a representative sample.
+    "IWM": [
+        "SMCI", "STRL", "ANF", "FTAI", "APPF", "ONTO", "MLI", "FLR", "FIX", "RMBS",
+        "BMI", "MARA", "RIOT", "APP", "SPSC", "CRS", "AIT", "CRVL", "ENSG", "ACIW",
+        "AX", "BOX", "CARS", "CECO", "CENTA", "CORT", "CRCT", "CTS", "DNOW", "ESE",
+        "FBP", "FSS", "GPI", "HNI", "KRYS", "MATX", "MLKN",
+    ],
+    **_SP500_BY_SECTOR,
+    "VGT": _SP500_BY_SECTOR["XLK"],
+    "VHT": _SP500_BY_SECTOR["XLV"],
+    "VFH": _SP500_BY_SECTOR["XLF"],
 }
 
 # Full-name display label for each supported ETF. The UI pairs these with
@@ -175,16 +207,16 @@ ETF_DISPLAY_NAMES: dict[str, str] = {
 
 # Sector universes drawn from across the supported ETFs; selectable without an ETF.
 PREDEFINED_UNIVERSES: dict[str, list[str]] = {
-    "Tech":        ["AAPL", "MSFT", "NVDA", "AVGO", "GOOGL", "META", "AMD", "CRM", "ADBE", "ORCL"],
-    "Medical":     ["LLY", "UNH", "JNJ", "ABBV", "MRK", "TMO", "PFE", "AMGN", "ISRG", "VRTX"],
-    "Finance":     ["JPM", "BRK-B", "V", "MA", "BAC", "WFC", "GS", "MS", "BLK", "AXP"],
-    "Energy":      ["XOM", "CVX", "COP", "EOG", "SLB", "MPC", "PSX", "OXY", "WMB", "VLO"],
-    "Consumer":    ["AMZN", "TSLA", "HD", "MCD", "WMT", "PG", "COST", "KO", "PEP", "NKE"],
+    "Tech": ["AAPL", "MSFT", "NVDA", "AVGO", "GOOGL", "META", "AMD", "CRM", "ADBE", "ORCL"],
+    "Medical": ["LLY", "UNH", "JNJ", "ABBV", "MRK", "TMO", "PFE", "AMGN", "ISRG", "VRTX"],
+    "Finance": ["JPM", "BRK-B", "V", "MA", "BAC", "WFC", "GS", "MS", "BLK", "AXP"],
+    "Energy": ["XOM", "CVX", "COP", "EOG", "SLB", "MPC", "PSX", "OXY", "WMB", "VLO"],
+    "Consumer": ["AMZN", "TSLA", "HD", "MCD", "WMT", "PG", "COST", "KO", "PEP", "NKE"],
     "Industrials": ["CAT", "GE", "HON", "UNP", "BA", "DE", "UPS", "LMT", "ETN", "RTX"],
-    "Communications": ["META", "GOOGL", "GOOG", "NFLX", "DIS", "VZ", "T", "CMCSA", "EA", "TTWO"],
-    "Utilities":   ["NEE", "SO", "DUK", "SRE", "AEP", "D", "EXC", "XEL", "ED", "PCG"],
+    "Communications": ["META", "GOOGL", "GOOG", "NFLX", "DIS", "VZ", "T", "CMCSA", "TTWO", "TMUS"],
+    "Utilities": ["NEE", "SO", "DUK", "SRE", "AEP", "D", "EXC", "XEL", "ED", "PCG"],
     "Real Estate": ["PLD", "AMT", "EQIX", "WELL", "SPG", "DLR", "O", "PSA", "CCI", "EXR"],
-    "Materials":   ["LIN", "SHW", "ECL", "APD", "FCX", "NEM", "CTVA", "DD", "NUE", "DOW"],
+    "Materials": ["LIN", "SHW", "ECL", "APD", "FCX", "NEM", "CTVA", "DD", "NUE", "DOW"],
 }
 
 
@@ -202,7 +234,8 @@ class UniverseProvider:
     def __init__(self, holdings_fetcher: Callable[[str], list[str]] | None = None):
         self._holdings_fetcher = holdings_fetcher or _yfinance_holdings
 
-    def etf_holdings(self, etf: str) -> list[str]:
+    def etf_holdings(self, etf: str, *, top_only: bool = False) -> list[str]:
+        """Every known holding, largest first when Yahoo's top 10 is available."""
         if etf not in ETF_FALLBACK_HOLDINGS:
             raise UserInputError(
                 f"Unknown ETF: {etf}. Supported: {', '.join(sorted(ETF_FALLBACK_HOLDINGS))}"
@@ -211,13 +244,17 @@ class UniverseProvider:
             live = self._holdings_fetcher(etf)
         except Exception:
             live = []
-        return [normalize_ticker(t) for t in live] or ETF_FALLBACK_HOLDINGS[etf]
+        holdings = dedupe_tickers(
+            [normalize_ticker(t) for t in live] + ETF_FALLBACK_HOLDINGS[etf]
+        )
+        return holdings[:_TOP_HOLDINGS] if top_only else holdings
 
     def resolve(self, request: RecommendationRequest) -> list[str]:
         """Union of ETF holdings, selected universes, and custom tickers, in that order."""
         tickers: list[str] = []
         if request.etf:
-            tickers.extend(self.etf_holdings(request.etf))
+            top_only = bool(_PER_STOCK_FEATURES.intersection(request.features))
+            tickers.extend(self.etf_holdings(request.etf, top_only=top_only))
         for universe in request.universes:
             if universe not in PREDEFINED_UNIVERSES:
                 raise UserInputError(

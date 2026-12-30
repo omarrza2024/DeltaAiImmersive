@@ -3,7 +3,7 @@
 import pytest
 
 from finance_dashboard.models import UserInputError
-from finance_dashboard.recommender.models import RecommendationRequest
+from finance_dashboard.recommender.models import FeatureName, RecommendationRequest
 from finance_dashboard.recommender.universe import (
     ETF_FALLBACK_HOLDINGS,
     PREDEFINED_UNIVERSES,
@@ -39,9 +39,21 @@ def test_multiple_universes_union_without_etf():
         assert t in tickers
 
 
-def test_etf_uses_live_holdings_when_available():
+def test_etf_lists_live_top_holdings_first_then_full_membership():
     provider = UniverseProvider(holdings_fetcher=lambda etf: ["AAA", "BBB"])
-    assert provider.resolve(request_with(etf="XLK")) == ["AAA", "BBB"]
+    tickers = provider.resolve(request_with(etf="XLK"))
+    assert tickers == ["AAA", "BBB", *ETF_FALLBACK_HOLDINGS["XLK"]]
+
+
+def test_spy_is_the_full_index_even_when_yahoo_returns_only_ten():
+    provider = UniverseProvider(holdings_fetcher=lambda etf: ["AAPL", "NVDA"])
+    assert len(provider.resolve(request_with(etf="SPY"))) >= 500
+
+
+@pytest.mark.parametrize("feature", [FeatureName.FUNDAMENTALS, FeatureName.SENTIMENT])
+def test_per_stock_features_only_use_top_holdings(feature):
+    provider = UniverseProvider(holdings_fetcher=lambda etf: [])
+    assert len(provider.resolve(request_with(etf="SPY", features=(feature,)))) == 10
 
 
 def test_etf_falls_back_to_static_holdings_when_fetch_fails():
@@ -74,7 +86,9 @@ def test_custom_tickers_merged_and_deduped():
     tickers = provider.resolve(
         request_with(etf="XLK", custom_tickers=("bbb", " ccc ", "CCC"))
     )
-    assert tickers == ["AAA", "BBB", "CCC"]
+    assert tickers[:2] == ["AAA", "BBB"]
+    assert tickers[-1] == "CCC"
+    assert len(tickers) == len(set(tickers))
 
 
 def test_empty_selection_rejected():

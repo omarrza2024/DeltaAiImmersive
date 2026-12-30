@@ -64,7 +64,10 @@ class StockRecommender:
         skipped = {t: "no market data" for t in tickers if t not in prices.columns}
         available = [t for t in tickers if t in prices.columns]
         if not available:
-            raise UserInputError("No market data for any selected ticker.")
+            raise UserInputError(
+                "Yahoo Finance didn't return any price data just now. "
+                "Please try again in a minute."
+            )
 
         matrix, feature_skipped = self._features.compute(prices[available], request.features)
         skipped.update(feature_skipped)

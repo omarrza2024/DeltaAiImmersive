@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 
+import pandas as pd
 import streamlit as st
 
 from finance_dashboard.auth.db import get_db
@@ -43,7 +44,6 @@ _RANGE_PERIODS = {
 # --- Shared services (no duplication) ------------------------------------
 
 
-@st.cache_data(ttl=300, show_spinner=False)
 def _ticker_exists(ticker: str) -> bool:
     try:
         df = fetch_history((ticker.upper(),), "5d")
@@ -52,7 +52,6 @@ def _ticker_exists(ticker: str) -> bool:
         return False
 
 
-@st.cache_data(ttl=120, show_spinner=False)
 def _quote(ticker: str, range_key: str = "1D") -> dict:
     """Return price + change over the chosen window.
 
@@ -64,6 +63,10 @@ def _quote(ticker: str, range_key: str = "1D") -> dict:
         df = fetch_history((ticker.upper(),), period)
     except Exception:
         return {"price": None, "base": None, "pct_change": None}
+    return _quote_from_history(df, ticker, range_key)
+
+
+def _quote_from_history(df, ticker: str, range_key: str) -> dict:
     if df.empty or ticker.upper() not in df.columns:
         return {"price": None, "base": None, "pct_change": None}
     series = df[ticker.upper()].dropna()
@@ -82,9 +85,13 @@ def _quote(ticker: str, range_key: str = "1D") -> dict:
 
 
 def _render_market_overview() -> None:
+    try:
+        history = fetch_history(tuple(t for t, _ in _INDICES), "5d")
+    except Exception:
+        history = pd.DataFrame()
     cols = st.columns(len(_INDICES))
     for (ticker, label), col in zip(_INDICES, cols):
-        q = _quote(ticker, "1D")
+        q = _quote_from_history(history, ticker, "1D")
         price = q["price"]
         pct = q["pct_change"]
         tone = "wl-flat"
@@ -169,7 +176,6 @@ def _render_stock_row(wid, ticker: str, username: str, db) -> None:
     with cols[5]:
         if st.button("✕", key=f"rm-{wid}-{ticker}", type="tertiary"):
             store.remove_ticker(db, username, wid, ticker)
-            _quote.clear()
             st.rerun()
     st.markdown('</div>', unsafe_allow_html=True)
 
@@ -319,8 +325,6 @@ def _render_compare_view(tickers: list[str]) -> None:
     """Full comparison view — normalized returns, metrics table, correlation,
     rolling volatility. Reuses the shared chart and analytics helpers so there's
     zero duplicated logic."""
-    import pandas as pd
-
     from finance_dashboard.analytics import (
         annualized_volatility,
         log_returns,
