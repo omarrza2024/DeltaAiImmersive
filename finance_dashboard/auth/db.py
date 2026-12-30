@@ -12,6 +12,10 @@ import os
 
 DB_NAME = "tradematrix"
 _GUEST_DB_KEY = "_guest_mongomock_db"
+# Session-state key storing the last connection-failure reason, so the
+# sign-in gate can tell the user WHY auth is unavailable (dead cluster vs.
+# missing config) instead of a generic "not configured" message.
+_DB_ERROR_KEY = "_mongo_connect_error"
 
 
 def get_mongo_uri() -> str | None:
@@ -42,11 +46,35 @@ def _get_guest_db():
     return st.session_state[_GUEST_DB_KEY]
 
 
+def _record_db_error(exc: Exception) -> None:
+    """Stash a human-readable reason on session_state so render_signin_gate
+    can surface it. Falls back silently if streamlit isn't importable."""
+    try:
+        import streamlit as st
+        st.session_state[_DB_ERROR_KEY] = f"{type(exc).__name__}: {exc}"
+    except Exception:
+        pass
+
+
+def get_last_db_error() -> str | None:
+    """Return the last recorded DB connection error, for UI messaging."""
+    try:
+        import streamlit as st
+        return st.session_state.get(_DB_ERROR_KEY)
+    except Exception:
+        return None
+
+
 def get_db():
     """Return the Mongo Database handle for the current session.
 
-    - Signed-in user → real MongoDB (or None when unconfigured).
+    - Signed-in user → real MongoDB (or None when unconfigured/unreachable).
     - Guest         → session-scoped mongomock DB (so Watchlist works).
+
+    Any connection failure (dead Atlas cluster, DNS SRV lookup failure,
+    auth error, TLS error) is caught and surfaced through get_last_db_error;
+    we never let pymongo raise out of here, otherwise the entire app page
+    crashes before the sign-in gate can render.
 
     The auth.ui import is deferred to avoid a circular import.
     """
@@ -60,6 +88,10 @@ def get_db():
     uri = get_mongo_uri()
     if not uri:
         return None
+
+    # Build the client inside a cached resource so Streamlit doesn't open a
+    # new connection every rerun. If construction raises (DNS/SRV failure,
+    # auth error, invalid URI), record and return None instead of crashing.
     try:
         import streamlit as st
 
@@ -69,6 +101,6 @@ def get_db():
             return MongoClient(u, **_mongo_client_kwargs())
 
         return _client(uri)[DB_NAME]
-    except Exception:
-        from pymongo import MongoClient
-        return MongoClient(uri, **_mongo_client_kwargs())[DB_NAME]
+    except Exception as exc:
+        _record_db_error(exc)
+        return None

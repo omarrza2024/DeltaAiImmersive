@@ -123,11 +123,25 @@ def render_signin_gate(
     """
     db = get_db()
     if db is None:
-        st.error(
-            "**MongoDB not configured.** Add `MONGO_URI = \"mongodb+srv://…\"` "
-            "to `.streamlit/secrets.toml`, then rerun the app. Auth is disabled "
-            "until then to prevent unauthenticated access."
-        )
+        from finance_dashboard.auth.db import get_last_db_error, get_mongo_uri
+        reason = get_last_db_error()
+        if reason and get_mongo_uri():
+            st.error(
+                "**MongoDB cluster unreachable.** The configured `MONGO_URI` "
+                "could not be resolved or connected to:\n\n"
+                f"`{reason}`\n\n"
+                "Most likely the Atlas cluster was paused, deleted, or the "
+                "connection string is out of date. Check the cluster at "
+                "mongodb.com/atlas/cluster, then update `MONGO_URI` in "
+                "`.streamlit/secrets.toml` and rerun. In the meantime you "
+                "can still use TradeMatrix as a guest — click **← Back to the app**."
+            )
+        else:
+            st.error(
+                "**MongoDB not configured.** Add `MONGO_URI = \"mongodb+srv://…\"` "
+                "to `.streamlit/secrets.toml`, then rerun the app. Auth is disabled "
+                "until then to prevent unauthenticated access."
+            )
         return
 
     st.markdown(f"### {headline}")
